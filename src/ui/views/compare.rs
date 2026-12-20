@@ -497,26 +497,26 @@ impl CompareState {
                         ui.request_repaint();
                     }
                     let mut pick = None;
-                    ui.row().fill().gap(10).children(|ui| {
-                        let style = Style::column()
-                            .w((width * 0.34).clamp(136., 416.))
-                            .h_fill()
-                            .min_h(0.)
-                            .gap(6);
-                        ui.container(style).children(|ui| {
-                            pick = entries(ui, report, &mut self.filter, self.selected.as_deref());
+                    ui.grid_cols(2)
+                        .col_weights(&[1.0, 2.0])
+                        .row_weights(&[1.0])
+                        .fill()
+                        .gap(10)
+                        .children(|ui| {
+                            ui.column().fill().min_h(0).gap(6).children(|ui| {
+                                pick = entries(ui, report, &mut self.filter, self.selected.as_deref());
+                            });
+                            ui.column().fill().min_h(0).gap(6).children(|ui| {
+                                if let Some(path) = &self.selected {
+                                    ui.text(path).w_fill().truncate().tooltip(path);
+                                } else {
+                                    ui.text("选择条目查看逐行差异").muted();
+                                }
+                                if let Some(diff) = &self.diff {
+                                    show_diff(ui, diff, &mut self.hunk, &mut self.jump);
+                                }
+                            });
                         });
-                        ui.column().fill().gap(6).children(|ui| {
-                            if let Some(path) = &self.selected {
-                                ui.text(path).w_fill().truncate().tooltip(path);
-                            } else {
-                                ui.text("选择条目查看逐行差异").muted();
-                            }
-                            if let Some(diff) = &self.diff {
-                                show_diff(ui, diff, &mut self.hunk, &mut self.jump);
-                            }
-                        });
-                    });
                     if let Some(path) = pick {
                         self.selected = Some(path.clone());
                         self.start(Request::Preview(path));

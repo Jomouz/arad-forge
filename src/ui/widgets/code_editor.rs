@@ -59,6 +59,8 @@ pub(crate) fn hover_menu(ui: &mut Ui<'_>, enabled: &mut bool, ctrl: &mut bool) -
 }
 
 pub(super) const DEFAULT_FONT_SIZE: f32 = 14.0;
+const MIN_FONT_SIZE: u8 = 10;
+const MAX_FONT_SIZE: u8 = 22;
 pub(super) const TAB_STOPS: usize = 4;
 pub(super) const MINIMAP_WIDTH: f32 = 84.0;
 const COMPLETION_ROW_H: f32 = 22.0;
@@ -1296,10 +1298,19 @@ impl CodeEditor {
                             {
                                 self.adjust_font_size(-1.0);
                             }
-                            ui.text(format_args!("{}px", self.font_size as u32))
-                                .text_sm()
-                                .mono()
-                                .muted();
+                            let mut size = self.font_size.round() as u8;
+                            if ui
+                                .number_input(&mut size, MIN_FONT_SIZE..=MAX_FONT_SIZE)
+                                .no_steppers()
+                                .small()
+                                .w(44.0 * t.text_scale.max(1.0))
+                                .aria_label("编辑器字号（px）")
+                                .tooltip("编辑器字号（px）")
+                                .changed()
+                            {
+                                self.adjust_font_size(f32::from(size) - self.font_size);
+                                ui.request_repaint();
+                            }
                             if ui
                                 .button("A+")
                                 .ghost()

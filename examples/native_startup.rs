@@ -3,12 +3,12 @@
 //! Times are microseconds from entry to main, not from OS process creation. `queue`,
 //! `read`, `index_wall`, `handoff`, `install`, `mount` and `dwm_wait` are durations.
 //!
-//! CPUI 0.4.0: Context::run_passes can call ui many times per frame. Only the
-//! install frame declares a no-op paint marker. On the opaque Win32 window path,
-//! when a frame reaches the presenter, it calls paint, softbuffer
-//! present[_with_damage] and GdiFlush, in that order. Runner delivers the wake
-//! in App::update outside View::frame. The interval paint..submit_upper brackets
-//! the attempt. BitBlt results are unavailable, and event dispatch can widen the bound.
+//! CPUI 0.4.1 can call `App::ui` several times per frame. Only the install
+//! frame declares a no-op paint marker. The opaque Win32 presenter paints
+//! before attempting DXGI `Present`, with softbuffer and `GdiFlush` on the
+//! fallback path. The runner delivers the wake in `App::update` after the
+//! frame returns. `paint..submit_upper` brackets the presentation attempt when
+//! one is made. Event dispatch can widen the bound.
 //! If another frame starts before update, its entry gives an earlier upper
 //! bound and `intervening_frame=1`. DwmFlush still runs in update.
 //! DwmFlush is a separate synchronization point, not per-window presentation or

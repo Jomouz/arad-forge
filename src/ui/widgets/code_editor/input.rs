@@ -1390,6 +1390,59 @@ mod tests {
     }
 
     #[test]
+    fn font_size_input_steps_and_clamps_without_editing_the_document() {
+        let (mut app, mut ctx, mut target) = canvas("original text");
+        ctx.set_text_scale(cpui::TextScale::Fixed(1.5));
+        ctx.frame(&mut target, &mut app);
+        let bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.role() == cpui::accesskit::Role::SpinButton
+                    && node.label() == Some("编辑器字号（px）"))
+                .then(|| node.bounds())
+                .flatten()
+            })
+            .expect("visible font size input");
+        ctx.input.pointer = Some((
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        ));
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.keys.push(Key::Up);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.editor.font_size, 15.0);
+
+        ctx.input.keys.push(Key::SelectAll);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.text = "9999".into();
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.editor.font_size, 22.0);
+        assert_eq!(app.editor.text(), "original text");
+        assert!(!app.editor.is_dirty());
+
+        let editor = app.editor.last_rect;
+        ctx.input.pointer = Some((editor.x + editor.w / 2.0, editor.y + editor.h / 2.0));
+        ctx.input.down = true;
+        ctx.input.pressed = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.text = "x".into();
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.editor.font_size, 22.0);
+        assert!(app.editor.is_dirty());
+    }
+
+    #[test]
     fn pointer_uses_character_intervals_not_caret_boundaries() {
         let (mut app, mut ctx, mut target) = canvas("[a][b]\t`a.img` 2\nplain\n'abc.ani' tail");
         app.editor.set_diagnostics(vec![(1, "check".into())]);

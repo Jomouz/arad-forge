@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Window-wide drag feedback and archive-open confirmation.
 
-use cpui::{Align, IconName, Place, Ui};
+use cpui::{Align, IconName, MotionEffect, Place, Ui};
 
 use crate::ui::shell::{AradForgeApp, PendingArchiveDrop, Transition};
 
@@ -37,31 +37,46 @@ impl AradForgeApp {
     }
 
     pub(crate) fn render_archive_drop_hint(ui: &mut Ui<'_>) {
-        if !ui.files_hovering() {
-            return;
+        let confirming = ui.is_dialog_open(OPEN_DROPPED_ARCHIVE);
+        let dropped = !ui.dropped_files().is_empty();
+        let hovering = ui.files_hovering() && !confirming && !dropped;
+        let reveal = |ui: &mut Ui<'_>| {
+            ui.reveal("archive-drop-hint", hovering)
+                .children(|ui, shown| {
+                    let theme = ui.theme();
+                    let width = (ui.window_size().0 - 32.0).clamp(0.0, 340.0);
+                    ui.overlay(Place::Center)
+                        .w(width)
+                        .p(16)
+                        .gap(8)
+                        .items_center()
+                        .bg(theme.surface)
+                        .rounded(theme.radius_lg)
+                        .border(1, theme.accent)
+                        .opacity(shown)
+                        .children(|ui| {
+                            ui.icon(IconName::FileArchive)
+                                .size(28)
+                                .text_color(theme.accent);
+                            ui.text("拖到这里打开封包")
+                                .font_semibold()
+                                .text_align(Align::Center);
+                            ui.text("支持 PVF 和 NPK，松手后确认")
+                                .text_sm()
+                                .text_align(Align::Center)
+                                .muted();
+                        });
+                });
+        };
+        if hovering || confirming || dropped {
+            // Show immediately on entry and clear the hint before a drop dialog.
+            ui.with_theme(
+                ui.theme().with_motion_effect(MotionEffect::Popup, false),
+                reveal,
+            );
+        } else {
+            reveal(ui);
         }
-        let theme = ui.theme();
-        let width = (ui.window_size().0 - 32.0).clamp(0.0, 340.0);
-        ui.overlay(Place::Center)
-            .w(width)
-            .p(16)
-            .gap(8)
-            .items_center()
-            .bg(theme.surface)
-            .rounded(theme.radius_lg)
-            .border(1, theme.accent)
-            .children(|ui| {
-                ui.icon(IconName::FileArchive)
-                    .size(28)
-                    .text_color(theme.accent);
-                ui.text("拖到这里打开封包")
-                    .font_semibold()
-                    .text_align(Align::Center);
-                ui.text("支持 PVF 和 NPK，松手后确认")
-                    .text_sm()
-                    .text_align(Align::Center)
-                    .muted();
-            });
     }
 
     pub(crate) fn render_dropped_archive_confirmation(&mut self, ui: &mut Ui<'_>) {

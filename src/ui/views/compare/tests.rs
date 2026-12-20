@@ -546,11 +546,25 @@ fn offscreen_compare_picker_preview_filter_and_source_switch() {
     screen.click("更改 1");
     screen.settle();
     assert_eq!(screen.panel.app.compare.filter.hits.len(), 1);
+    let entry = screen.bounds("a.txt");
     screen.click("a.txt");
     screen.settle();
     let old = screen.bounds("before");
     let new = screen.bounds("after");
+    assert!(entry.x1 < old.x0);
     assert!(old.y0 < new.y0 && new.y1 <= 620. && new.x1 <= 960.);
+
+    screen.ctx.set_text_scale(cpui::TextScale::Fixed(1.5));
+    screen.settle();
+    let entry = screen.bounds("a.txt");
+    let old = screen.bounds("before");
+    let new = screen.bounds("after");
+    let navigation = screen.bounds("下一处");
+    assert!(entry.x1 < old.x0 && navigation.y1 <= old.y0);
+    assert!(old.y0 < new.y0 && new.y1 <= 620. && new.x1 <= 960.);
+    screen.ctx.set_text_scale(cpui::TextScale::Fixed(1.0));
+    screen.settle();
+
     screen.click("当前文件");
     screen.settle();
     let external = dir.path().join("external.txt");

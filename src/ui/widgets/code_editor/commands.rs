@@ -505,7 +505,10 @@ impl CodeEditor {
     }
 
     pub fn adjust_font_size(&mut self, delta: f32) {
-        let next = (self.font_size + delta).clamp(10.0, 22.0);
+        let next = (self.font_size + delta).clamp(
+            f32::from(super::MIN_FONT_SIZE),
+            f32::from(super::MAX_FONT_SIZE),
+        );
         if (next - self.font_size).abs() > 0.1 {
             self.font_size = next;
             self.width_cache.clear();

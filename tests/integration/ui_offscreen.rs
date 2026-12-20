@@ -316,9 +316,11 @@ fn offscreen_archive_drop_confirms_before_loading_and_protects_drafts() {
     ctx.input.file_hover = true;
     ctx.frame(&mut target, &mut app);
     assert!(control_bounds(&ctx, "拖到这里打开封包").is_some());
-    ctx.input.file_hover = false;
+    // Drop and hover can arrive in the same frame.
     ctx.input.dropped = vec![archive.clone()];
     ctx.frame(&mut target, &mut app);
+    ctx.input.file_hover = false;
+    assert!(control_bounds(&ctx, "拖到这里打开封包").is_none());
     assert!(control_bounds(&ctx, "打开封包？").is_some());
     assert!(control_bounds(&ctx, &archive.display().to_string()).is_some());
     assert_eq!(app.session.selected_path.as_deref(), Some(path));
