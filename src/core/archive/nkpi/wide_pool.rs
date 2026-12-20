@@ -623,19 +623,31 @@ impl WideStringPool {
         if text.contains('\0') {
             return Err("宽字符字符串池不支持包含空字符 (NUL) 的字符串".into());
         }
-        if !self.len().is_multiple_of(2) {
-            let prev_odd = self.tail.last().copied().or(self.trailing_odd).unwrap_or(0);
-            self.tail.push(0);
-            if prev_odd != 0 {
-                // Terminate the non-zero odd residue code unit `[prev_odd, 0]` so sequential
-                // pool scans (`for_each_entry`, `lookup_all_ascii_ids`, and reopened saves)
-                // never concatenate it onto the newly appended string.
-                self.tail.extend_from_slice(&[0, 0]);
-            }
-        }
-        let start = self.len();
+        let len = self.len();
+        let odd_byte = (!len.is_multiple_of(2))
+            .then(|| self.tail.last().copied().or(self.trailing_odd).unwrap_or(0));
+        let even_end = len & !1;
+        let terminated = if even_end == 0 {
+            true
+        } else if even_end >= self.base_len + 2 {
+            self.tail[even_end - self.base_len - 2..even_end - self.base_len] == [0, 0]
+        } else {
+            let mut unit = Vec::new();
+            self.read_utf16_range(even_end - 2, even_end, &mut unit);
+            unit == [0, 0]
+        };
+        let padding: &[u8] = match (odd_byte, terminated) {
+            (None, true) => &[],
+            (None, false) => &[0, 0],
+            (Some(0), _) => &[0],
+            (Some(_), true) => &[0, 0, 0],
+            // Completing this code unit would extend an existing unterminated string.
+            (Some(_), false) => return Err("宽字符字符串池末尾有不完整字符，无法无损追加".into()),
+        };
+        let start = len.saturating_add(padding.len());
         let id = i32::try_from(start.saturating_add(1))
             .map_err(|_| "宽字符字符串池已超出 2 GiB 索引上限".to_owned())?;
+        self.tail.extend_from_slice(padding);
         for unit in text.encode_utf16() {
             self.tail.extend_from_slice(&unit.to_le_bytes());
         }
@@ -1344,6 +1356,36 @@ mod tests {
             pool.read_cstr(((hits[1][0] as usize) >> 1) * 2, false),
             "[rarity]"
         );
+    }
+
+    #[test]
+    fn appending_preserves_an_existing_unterminated_string() {
+        for original in [&[b'a', 0][..], &[b'a', 0, 0][..]] {
+            let mut pool = WideStringPool::from_raw_bytes(original);
+            assert_eq!(pool.read_cstr(0, false), "a");
+            assert_eq!(pool.append_string("new_item").unwrap(), 5);
+            assert_eq!(pool.append_string("another").unwrap(), 23);
+            let queries = [("a", false), ("new_item", false), ("another", false)];
+            let ids = vec![vec![1], vec![5], vec![23]];
+            assert_eq!(pool.read_cstr(0, false), "a");
+            assert_eq!(pool.lookup_all_ascii_ids(&queries, true), ids);
+
+            let mut saved = Vec::new();
+            pool.write_all_to(&mut saved).unwrap();
+            assert!(saved.starts_with(original));
+            let reopened = WideStringPool::from_raw_bytes(&saved);
+            assert_eq!(reopened.read_cstr(0, false), "a");
+            assert_eq!(reopened.read_cstr(4, false), "new_item");
+            assert_eq!(reopened.read_cstr(22, false), "another");
+            assert_eq!(reopened.lookup_all_ascii_ids(&queries, true), ids);
+        }
+
+        let original = [b'a', 0, b'b'];
+        let mut pool = WideStringPool::from_raw_bytes(&original);
+        assert!(pool.append_string("new_item").is_err());
+        let mut saved = Vec::new();
+        pool.write_all_to(&mut saved).unwrap();
+        assert_eq!(saved, original);
     }
 
     #[test]

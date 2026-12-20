@@ -1722,14 +1722,16 @@ impl NkpiArchive {
                             // An out-of-range ID must not acquire a target in an untouched script.
                             let mut rebound = false;
                             let issues = Self::payload_issues(entry.data_type, bytes, |id| {
-                                let valid = self.is_valid_string_id(id);
-                                rebound |= valid
-                                    && !string_id_in_bounds(
-                                        id,
-                                        source.base_str_a_len,
-                                        source.base_str_w_len,
-                                    );
-                                valid
+                                if string_id_in_bounds(
+                                    id,
+                                    source.base_str_a_len,
+                                    source.base_str_w_len,
+                                ) {
+                                    return true;
+                                }
+                                let newly_valid = self.is_valid_string_id(id);
+                                rebound |= newly_valid;
+                                newly_valid
                             });
                             if rebound {
                                 return (report, Some(index));
@@ -3022,21 +3024,7 @@ pub(in crate::core::archive) fn intern_path_component(
         cache.insert(text.to_owned(), existing);
         return Ok(existing);
     }
-    if !str_w.len().is_multiple_of(2) {
-        str_w.append_raw_bytes(&[0]);
-    }
-    let u16_off = str_w.len() / 2;
-    let id = u16_off
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(1))
-        .and_then(|v| i32::try_from(v).ok())
-        .ok_or_else(|| "NKPI 宽字符字符串池偏移超出上限".to_owned())?;
-    let mut raw = Vec::with_capacity((text.len() + 1) * 2);
-    for unit in text.encode_utf16() {
-        raw.extend_from_slice(&unit.to_le_bytes());
-    }
-    raw.extend_from_slice(&[0, 0]);
-    str_w.append_raw_bytes(&raw);
+    let id = str_w.append_string(text)?;
     cache.insert(text.to_owned(), id);
     Ok(id)
 }
