@@ -1184,3 +1184,64 @@ fn dir_import_ui_review_captures() {
         b"[ui]\r\n`alpha_updated`\r\n"
     );
 }
+
+#[test]
+fn large_tables_keep_independent_views() {
+    const X: &str = "strings/x.str";
+    const Y: &str = "strings/y.str";
+    let raw = b"name>value\r\n".repeat(23000);
+    let mut w = Workbench::new(&[(X, &raw), (Y, &raw), (A, b"ordinary")]);
+    let ready = |w: &mut Workbench| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while w.app.session.loading_string_table() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            w.frame();
+        }
+    };
+    w.app.select_file(X);
+    ready(&mut w);
+    w.app.editor.select_range(Pos::new(123, 3), Pos::new(123, 3));
+    w.app.select_file(Y);
+    ready(&mut w);
+    w.app.editor.select_range(Pos::new(234, 4), Pos::new(234, 4));
+    w.app.select_file(A);
+    w.app.select_file(X);
+    ready(&mut w);
+    assert_eq!(w.app.editor.caret(), Pos::new(123, 3));
+    w.app.select_file(Y);
+    ready(&mut w);
+    assert_eq!(w.app.editor.caret(), Pos::new(234, 4));
+}
+
+#[test]
+fn split_preview_reuses_the_previous_tab_view() {
+    let mut w = Workbench::new(&[(A, &b"alpha\n".repeat(200)), (B, b"beta")]);
+    w.app.select_file(A);
+    w.app.editor.select_range(Pos::new(80, 2), Pos::new(80, 2));
+    w.app.select_file(B);
+    w.app.document_groups.secondary_tabs.push(B.into());
+    w.app.document_groups.secondary_active = true;
+    w.settle();
+    assert_eq!(w.app.document_groups.preview().editor.caret(), Pos::new(80, 2));
+    w.app.select_file(A);
+    w.settle();
+    assert_eq!(w.app.editor.caret(), Pos::new(80, 2));
+}
+
+#[test]
+fn rename_moves_background_view_and_snapshot_path() {
+    const RENAMED: &str = "etc/renamed.etc";
+    let mut w = Workbench::new(&[(A, &b"alpha\n".repeat(200)), (B, b"beta")]);
+    w.app.select_file(A);
+    w.app.editor.select_range(Pos::new(80, 2), Pos::new(80, 2));
+    w.app.select_file(B);
+    w.app.session.source_clone().unwrap().write().unwrap()
+        .replace_entry(RENAMED, &b"alpha\n".repeat(200)).unwrap();
+    w.app.document_groups.rename_paths(&[(A.into(), RENAMED.into())]);
+    w.app.session.open_tabs.iter_mut().for_each(|path| {
+        if path == A { *path = RENAMED.into(); }
+    });
+    w.app.select_file(RENAMED);
+    assert_eq!(w.app.editor.caret(), Pos::new(80, 2));
+}
