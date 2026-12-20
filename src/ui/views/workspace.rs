@@ -571,7 +571,9 @@ impl AradForgeApp {
 
     pub(crate) fn prune_document_groups(&mut self) {
         let groups = &mut self.document_groups;
-        groups.views.retain(|path, _| self.session.open_tabs.contains(path));
+        groups
+            .views
+            .retain(|path, _| self.session.open_tabs.contains(path));
         groups
             .secondary_tabs
             .retain(|path| self.session.open_tabs.contains(path));

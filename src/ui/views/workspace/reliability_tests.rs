@@ -1201,10 +1201,14 @@ fn large_tables_keep_independent_views() {
     };
     w.app.select_file(X);
     ready(&mut w);
-    w.app.editor.select_range(Pos::new(123, 3), Pos::new(123, 3));
+    w.app
+        .editor
+        .select_range(Pos::new(123, 3), Pos::new(123, 3));
     w.app.select_file(Y);
     ready(&mut w);
-    w.app.editor.select_range(Pos::new(234, 4), Pos::new(234, 4));
+    w.app
+        .editor
+        .select_range(Pos::new(234, 4), Pos::new(234, 4));
     w.app.select_file(A);
     w.app.select_file(X);
     ready(&mut w);
@@ -1223,7 +1227,10 @@ fn split_preview_reuses_the_previous_tab_view() {
     w.app.document_groups.secondary_tabs.push(B.into());
     w.app.document_groups.secondary_active = true;
     w.settle();
-    assert_eq!(w.app.document_groups.preview().editor.caret(), Pos::new(80, 2));
+    assert_eq!(
+        w.app.document_groups.preview().editor.caret(),
+        Pos::new(80, 2)
+    );
     w.app.select_file(A);
     w.settle();
     assert_eq!(w.app.editor.caret(), Pos::new(80, 2));
@@ -1236,7 +1243,9 @@ fn rename_moves_background_view_and_snapshot_path() {
     w.app.select_file(A);
     w.app.editor.select_range(Pos::new(80, 2), Pos::new(80, 2));
     w.app.select_file(B);
-    w.app.document_groups.rename_paths(&[(A.into(), RENAMED.into())]);
+    w.app
+        .document_groups
+        .rename_paths(&[(A.into(), RENAMED.into())]);
     let snapshot = w.app.document_groups.views.get(RENAMED).unwrap();
     assert_eq!(snapshot.path.as_deref(), Some(RENAMED));
     assert_eq!(snapshot.editor.caret(), Pos::new(80, 2));
@@ -1286,7 +1295,10 @@ fn dragging_last_secondary_tab_back_preserves_left_document_view() {
     w.release();
     assert!(w.app.document_groups.contains(B));
     assert_eq!(w.app.document_groups.preview().path.as_deref(), Some(A));
-    assert_eq!(w.app.document_groups.preview().editor.caret(), Pos::new(73, 2));
+    assert_eq!(
+        w.app.document_groups.preview().editor.caret(),
+        Pos::new(73, 2)
+    );
 
     // Move the only secondary tab back to the left pane, collapsing the split.
     w.press("b.etc");
