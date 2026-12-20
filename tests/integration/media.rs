@@ -638,6 +638,30 @@ fn compiled_ani_single_file_transfer_keeps_binary_when_saved_and_reopened() {
 }
 
 #[test]
+fn opaque_classic_ani_single_file_import_keeps_raw_replacement() {
+    use arad_forge::service::WorkspaceSession;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("opaque.ani");
+    let path = "animation/opaque.ani";
+    let raw = [1, 0, 0];
+    let replacement = [2, 0, 0];
+    let mut pack = crate::fixtures::build_test_pack();
+    pack.upsert_file_by_path(path, &raw);
+    let mut session = WorkspaceSession::new_ephemeral();
+    session.load_source_sync(Source::Classic(pack));
+    session.select_file(path);
+    assert!(matches!(session.rendered, Some(Rendered::Hex)));
+    session.export_selected(&file).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), raw);
+    std::fs::write(&file, replacement).unwrap();
+    session.import_raw_bytes(&file).unwrap();
+    assert_eq!(session.selected_raw, replacement);
+    session.checkout_history(0).unwrap();
+    assert_eq!(session.selected_raw, raw);
+}
+
+#[test]
 fn compiled_ani_distinguishes_empty_headers_and_extended_effects() {
     let header = [0, 0, 0, 0, 1, 0, 1, 0, 0];
     assert_eq!(

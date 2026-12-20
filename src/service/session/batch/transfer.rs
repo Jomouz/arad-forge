@@ -98,15 +98,13 @@ fn push_existing_import(
     bytes: Vec<u8>,
 ) -> Result<(), String> {
     let entry = read_entry(source, path)?;
-    let before = editable(&entry);
-    let content = if source.is_compiled_ani_entry(path, &entry.raw) {
+    let content = if let Some(before) = entry.rendered.compiled_ani_text() {
         if bytes == entry.raw {
             return Ok(());
         }
         match read_ani_import(&bytes).map_err(|e| format!("{path}：{e}"))? {
             None => Content::Raw(bytes),
             Some(text) => {
-                let before = before.ok_or_else(|| format!("{path} 无法无损编辑二进制 ANI"))?;
                 if text
                     .lines()
                     .map(str::trim)
@@ -121,7 +119,7 @@ fn push_existing_import(
                 }
             }
         }
-    } else if let Some(before) = before {
+    } else if let Some(before) = editable(&entry) {
         if bytes == before.as_bytes() {
             return Ok(());
         }

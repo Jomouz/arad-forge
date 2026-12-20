@@ -383,6 +383,34 @@ fn compiled_ani_batch_transfer_previews_text_and_keeps_binary() {
 }
 
 #[test]
+fn opaque_classic_ani_batch_import_keeps_raw_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("opaque.ani");
+    let path = "animation/opaque.ani";
+    let raw = [1, 0, 0];
+    let replacement = [2, 0, 0];
+    let mut session = WorkspaceSession::new_ephemeral();
+    session.load_source_sync(source(&[(path, &raw)]));
+    let src = session.source_clone().unwrap();
+    let transfer = Transfer {
+        dest: file.clone(),
+        folder: None,
+        paths: vec![path.into()],
+    };
+    let stop = Cancellation::default();
+    transfer.export(&src, &stop).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), raw);
+    std::fs::write(&file, replacement).unwrap();
+    let plan = transfer
+        .import(&src, session.history.revision(), &stop)
+        .unwrap();
+    session
+        .commit_batch(plan.batch.unwrap(), "import", HistoryActor::User)
+        .unwrap();
+    assert_eq!(src.read().unwrap().read_file(path), replacement);
+}
+
+#[test]
 fn folder_roundtrip_is_atomic_undoable_and_rejects_stale_plans() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = WorkspaceSession::new_ephemeral();

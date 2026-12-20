@@ -44,6 +44,19 @@ pub enum Rendered {
     Empty,
 }
 
+impl Rendered {
+    pub(crate) fn compiled_ani_text(&self) -> Option<&str> {
+        match self {
+            Self::Text {
+                text,
+                lossless: true,
+                note,
+            } if note.as_deref() == Some(COMPILED_ANI_NOTE) => Some(text),
+            _ => None,
+        }
+    }
+}
+
 impl Source {
     pub fn summary(&self) -> String {
         match self {
@@ -313,7 +326,7 @@ impl Source {
         crate::core::text::mixed::encode_text_file(path, text, self.text_codec(), original)
     }
 
-    pub(crate) fn is_compiled_ani_entry(&self, path: &str, data: &[u8]) -> bool {
+    fn is_compiled_ani_entry(&self, path: &str, data: &[u8]) -> bool {
         matches!(self, Self::Classic(_)) && is_compiled_ani_candidate(path, data)
     }
 

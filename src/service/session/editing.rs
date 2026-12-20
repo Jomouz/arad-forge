@@ -9,7 +9,6 @@ use crate::core::archive::nkpi::decompiler::{
     NkpiMutablePool, compile_compatible_nkpi_with_pool, compile_tokens_with_intern,
     split_token_stream,
 };
-use crate::core::archive::render::COMPILED_ANI_NOTE;
 use crate::core::archive::{DecompileMode, Rendered, Source};
 use crate::core::catalog::AnnotationProfile;
 use crate::core::media::ani::{encode_binary_ani, read_ani_import};
@@ -1209,7 +1208,12 @@ impl WorkspaceSession {
         if before_bytes != self.selected_raw {
             return Err("条目已修改，请重新载入后再导入".into());
         }
-        let bytes = if guard.is_compiled_ani_entry(&inner, &before_bytes) {
+        let bytes = if self
+            .rendered
+            .as_ref()
+            .and_then(Rendered::compiled_ani_text)
+            .is_some()
+        {
             let imported = if bytes == before_bytes {
                 bytes
             } else if let Some(text) = read_ani_import(&bytes)? {
@@ -1254,12 +1258,8 @@ impl WorkspaceSession {
             Some(Rendered::Script { text, .. }) => {
                 Some(Cow::Owned(text.replace("\r\n", "\n").replace('\n', "\r\n")))
             }
-            Some(Rendered::Text { text, note, .. })
-                if note.as_deref() == Some(COMPILED_ANI_NOTE) =>
-            {
-                Some(Cow::Borrowed(text.as_str()))
-            }
-            _ => None,
+            Some(rendered) => rendered.compiled_ani_text().map(Cow::Borrowed),
+            None => None,
         };
         let bytes = text
             .as_deref()
