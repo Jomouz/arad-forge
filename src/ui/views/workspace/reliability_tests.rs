@@ -1184,3 +1184,162 @@ fn dir_import_ui_review_captures() {
         b"[ui]\r\n`alpha_updated`\r\n"
     );
 }
+
+#[test]
+fn large_tables_keep_independent_views() {
+    const X: &str = "strings/x.str";
+    const Y: &str = "strings/y.str";
+    let raw = b"name>value\r\n".repeat(23000);
+    let mut w = Workbench::new(&[(X, &raw), (Y, &raw), (A, b"ordinary")]);
+    let ready = |w: &mut Workbench| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while w.app.session.loading_string_table() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            w.frame();
+        }
+    };
+    w.app.select_file(X);
+    ready(&mut w);
+    w.app
+        .editor
+        .select_range(Pos::new(123, 3), Pos::new(123, 3));
+    w.app.select_file(Y);
+    ready(&mut w);
+    w.app
+        .editor
+        .select_range(Pos::new(234, 4), Pos::new(234, 4));
+    w.app.select_file(A);
+    w.app.select_file(X);
+    ready(&mut w);
+    assert_eq!(w.app.editor.caret(), Pos::new(123, 3));
+    w.app.select_file(Y);
+    ready(&mut w);
+    assert_eq!(w.app.editor.caret(), Pos::new(234, 4));
+}
+
+#[test]
+fn split_preview_reuses_the_previous_tab_view() {
+    let mut w = Workbench::new(&[(A, &b"alpha\n".repeat(200)), (B, b"beta")]);
+    w.app.select_file(A);
+    w.app.editor.select_range(Pos::new(80, 2), Pos::new(80, 2));
+    w.app.select_file(B);
+    w.app.document_groups.secondary_tabs.push(B.into());
+    w.app.document_groups.secondary_active = true;
+    w.settle();
+    assert_eq!(
+        w.app.document_groups.preview().editor.caret(),
+        Pos::new(80, 2)
+    );
+    w.app.select_file(A);
+    w.settle();
+    assert_eq!(w.app.editor.caret(), Pos::new(80, 2));
+}
+
+#[test]
+fn rename_moves_background_view_and_snapshot_path() {
+    const RENAMED: &str = "etc/renamed.etc";
+    let mut w = Workbench::new(&[(A, &b"alpha\n".repeat(200)), (B, b"beta")]);
+    w.app.select_file(A);
+    w.app.editor.select_range(Pos::new(80, 2), Pos::new(80, 2));
+    w.app.select_file(B);
+    w.app
+        .document_groups
+        .rename_paths(&[(A.into(), RENAMED.into())]);
+    let snapshot = w.app.document_groups.views.get(RENAMED).unwrap();
+    assert_eq!(snapshot.path.as_deref(), Some(RENAMED));
+    assert_eq!(snapshot.editor.caret(), Pos::new(80, 2));
+    assert!(!w.app.document_groups.views.contains_key(A));
+}
+
+#[test]
+fn three_large_tables_restore_after_decode_eviction() {
+    const X: &str = "strings/a.str";
+    const Y: &str = "strings/b.str";
+    const Z: &str = "strings/c.str";
+    let raw = b"name>value\r\n".repeat(23000);
+    let mut w = Workbench::new(&[(X, &raw), (Y, &raw), (Z, &raw)]);
+    let ready = |w: &mut Workbench| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while w.app.session.loading_string_table() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            w.frame();
+        }
+    };
+    for (path, line) in [(X, 140), (Y, 280), (Z, 420)] {
+        w.app.select_file(path);
+        ready(&mut w);
+        let pos = Pos::new(line, 3);
+        w.app.editor.select_range(pos, pos);
+    }
+    for (path, line) in [(X, 140), (Y, 280), (Z, 420)] {
+        w.app.select_file(path);
+        ready(&mut w);
+        assert_eq!(w.app.editor.caret(), Pos::new(line, 3));
+    }
+}
+
+#[test]
+fn dragging_last_secondary_tab_back_preserves_left_document_view() {
+    let mut w = Workbench::new(&[(A, &b"alpha\n".repeat(200)), (B, b"beta")]);
+    w.app.select_file(A);
+    w.app.editor.select_range(Pos::new(73, 2), Pos::new(73, 2));
+    w.app.select_file(B);
+    w.settle();
+
+    // Create the split through the same tab drag/drop path used by the UI.
+    w.press("b.etc");
+    w.ctx.input.pointer = Some((1180., 350.));
+    w.settle();
+    w.release();
+    assert!(w.app.document_groups.contains(B));
+    assert_eq!(w.app.document_groups.preview().path.as_deref(), Some(A));
+    assert_eq!(
+        w.app.document_groups.preview().editor.caret(),
+        Pos::new(73, 2)
+    );
+
+    // Move the only secondary tab back to the left pane, collapsing the split.
+    w.press("b.etc");
+    w.ctx.input.pointer = Some((100., 350.));
+    w.settle();
+    w.release();
+    assert!(!w.app.document_groups.contains(B));
+    assert!(w.app.document_groups.secondary_tabs.is_empty());
+
+    w.click("a.etc");
+    w.settle();
+    assert_eq!(w.app.session.selected_path.as_deref(), Some(A));
+    assert_eq!(w.app.editor.caret(), Pos::new(73, 2));
+}
+
+#[test]
+fn cross_group_switch_preserves_previous_preview() {
+    const C: &str = "etc/c.etc";
+    let mut w = Workbench::new(&[(A, &b"alpha\n".repeat(200)), (B, b"beta"), (C, b"gamma")]);
+    w.app.select_file(A);
+    w.app.editor.select_range(Pos::new(73, 2), Pos::new(73, 2));
+    w.app.select_file(B);
+    w.app.select_file(C);
+    w.app.select_file(A);
+    w.settle();
+
+    // Move B using the real drag path; A remains the left-hand preview.
+    w.press("b.etc");
+    w.ctx.input.pointer = Some((1180., 350.));
+    w.settle();
+    w.release();
+    assert!(w.app.document_groups.contains(B));
+    assert_eq!(w.app.session.selected_path.as_deref(), Some(B));
+    assert_eq!(w.app.document_groups.preview().path.as_deref(), Some(A));
+
+    // Clicking C from the other group must park A before switching previews.
+    w.click("c.etc");
+    w.settle();
+    assert_eq!(w.app.session.selected_path.as_deref(), Some(C));
+    w.click("a.etc");
+    w.settle();
+    assert_eq!(w.app.session.selected_path.as_deref(), Some(A));
+    assert_eq!(w.app.editor.caret(), Pos::new(73, 2));
+}
