@@ -13,8 +13,9 @@ use super::{
     Cancellation, Changes, Content, MAX_EDITOR_BYTES, Plan, Rendered, Source, editable, read_entry,
 };
 use crate::core::{
-    archive::render::is_text_like_ext, catalog::dict::is_plain_script_ext,
-    media::ani::read_ani_import,
+    archive::render::is_text_like_ext,
+    catalog::dict::is_plain_script_ext,
+    media::ani::{read_ani_import, same_ani_text},
 };
 
 pub(crate) struct Transfer {
@@ -105,12 +106,7 @@ fn push_existing_import(
         match read_ani_import(&bytes).map_err(|e| format!("{path}：{e}"))? {
             None => Content::Raw(bytes),
             Some(text) => {
-                if text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .eq(before.lines().filter(|line| !line.is_empty()))
-                {
+                if same_ani_text(before, &text) {
                     return Ok(());
                 }
                 Content::Text {

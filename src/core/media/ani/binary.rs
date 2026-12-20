@@ -6,7 +6,7 @@ use super::{AniData, AniFrame, MAX_DELAY_MS, MIN_DELAY_MS};
 use std::borrow::Cow;
 
 mod editor;
-pub(crate) use editor::binary_ani_matches_number;
+pub(crate) use editor::{binary_ani_matches_number, same_ani_text};
 pub use editor::{decode_binary_ani, encode_binary_ani};
 
 /// Read a compiled ANI replacement as editable text, or return None for valid binary.
@@ -18,12 +18,18 @@ pub(crate) fn read_ani_import(incoming: &[u8]) -> Result<Option<Cow<'_, str>>, S
         [0xff, 0xfe, rest @ ..] => (encoding_rs::UTF_16LE, rest),
         [0xfe, 0xff, rest @ ..] => (encoding_rs::UTF_16BE, rest),
         [0xef, 0xbb, 0xbf, rest @ ..] => (encoding_rs::UTF_8, rest),
-        _ if std::str::from_utf8(incoming).is_ok() => (encoding_rs::UTF_8, incoming),
-        _ => (encoding_rs::EUC_KR, incoming),
+        _ => match std::str::from_utf8(incoming) {
+            Ok(text) => return import_ani_text(Cow::Borrowed(text)),
+            Err(_) => (encoding_rs::EUC_KR, incoming),
+        },
     };
     let text = encoding
         .decode_without_bom_handling_and_without_replacement(bytes)
         .ok_or("无法无损读取导入的 ANI 文本")?;
+    import_ani_text(text)
+}
+
+fn import_ani_text(text: Cow<'_, str>) -> Result<Option<Cow<'_, str>>, String> {
     if !text.trim_start().starts_with('[') || text.contains('\0') {
         return Err("导入文件不是有效的 ANI 文本或二进制 ANI".into());
     }

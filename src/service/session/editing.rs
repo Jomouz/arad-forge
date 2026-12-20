@@ -11,7 +11,7 @@ use crate::core::archive::nkpi::decompiler::{
 };
 use crate::core::archive::{DecompileMode, Rendered, Source};
 use crate::core::catalog::AnnotationProfile;
-use crate::core::media::ani::{encode_binary_ani, read_ani_import};
+use crate::core::media::ani::{encode_binary_ani, read_ani_import, same_ani_text};
 use crate::core::script::buffer::TextBuffer;
 #[cfg(feature = "gui")]
 use crate::core::script::sound::SoundReference;
@@ -1200,6 +1200,17 @@ impl WorkspaceSession {
             self.logs.push(format!("[错误] 读取导入文件失败: {e}"));
             format!("导入失败: {e}")
         })?;
+        let compiled_ani = self.rendered.as_ref().and_then(Rendered::compiled_ani_text);
+        let bytes = if let Some(before) = compiled_ani
+            && bytes != self.selected_raw
+            && let Some(text) = read_ani_import(&bytes)?
+        {
+            (!same_ani_text(before, &text))
+                .then(|| encode_binary_ani(&self.selected_raw, &text))
+                .transpose()?
+        } else {
+            Some(bytes)
+        };
         let mut guard = src_arc.write().unwrap_or_else(|e| e.into_inner());
         if inner.eq_ignore_ascii_case("stringtable.bin") && matches!(&*guard, Source::Classic(_)) {
             return Err("stringtable.bin 由脚本编译器维护，请修改引用它的脚本".into());
@@ -1208,26 +1219,10 @@ impl WorkspaceSession {
         if before_bytes != self.selected_raw {
             return Err("条目已修改，请重新载入后再导入".into());
         }
-        let bytes = if self
-            .rendered
-            .as_ref()
-            .and_then(Rendered::compiled_ani_text)
-            .is_some()
-        {
-            let imported = if bytes == before_bytes {
-                bytes
-            } else if let Some(text) = read_ani_import(&bytes)? {
-                encode_binary_ani(&before_bytes, &text)?
-            } else {
-                bytes
-            };
-            if imported == before_bytes {
-                drop(guard);
-                return Ok(("文件内容未变更".into(), self.refresh_selected_file()));
-            }
-            imported
-        } else {
-            bytes
+        let Some(bytes) = bytes.filter(|bytes| compiled_ani.is_none() || bytes != &before_bytes)
+        else {
+            drop(guard);
+            return Ok(("文件内容未变更".into(), self.refresh_selected_file()));
         };
         let len = bytes.len();
         let payload = classic_payload(&guard, &inner);

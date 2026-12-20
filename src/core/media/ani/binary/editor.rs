@@ -36,7 +36,7 @@ pub(crate) fn binary_ani_matches_number(data: &[u8], number: i32) -> bool {
 pub fn encode_binary_ani(data: &[u8], text: &str) -> Result<Vec<u8>, String> {
     let mut ani = BinaryAni::parse(data).ok_or("无法解析原始二进制 ANI")?;
     let before = ani.text().ok_or("不支持的二进制 ANI 字段")?;
-    if before == text {
+    if same_ani_text(&before, text) {
         return Ok(data.to_vec());
     }
     ani.edit(&before, text)?;
@@ -45,6 +45,14 @@ pub fn encode_binary_ani(data: &[u8], text: &str) -> Result<Vec<u8>, String> {
         return Err("二进制 ANI 回读校验失败，未写入".into());
     }
     Ok(out)
+}
+
+pub(crate) fn same_ani_text(left: &str, right: &str) -> bool {
+    fn lines(text: &str) -> impl Iterator<Item = &str> {
+        text.lines().map(str::trim).filter(|line| !line.is_empty())
+    }
+
+    left == right || lines(left).eq(lines(right))
 }
 
 fn safe_label(bytes: &[u8]) -> Option<Cow<'_, str>> {

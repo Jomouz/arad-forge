@@ -8,7 +8,7 @@
 //!    `[FRAME000]`, `[IMAGE]`, `[IMAGE POS]`, `[IMAGE RATE]`, `[IMAGE ROTATE]`, `[RGBA]`, `[DELAY]`).
 
 mod binary;
-pub(crate) use binary::{binary_ani_matches_number, read_ani_import};
+pub(crate) use binary::{binary_ani_matches_number, read_ani_import, same_ani_text};
 pub use binary::{decode_binary_ani, encode_binary_ani, parse_binary_ani};
 
 use std::cmp::Reverse;

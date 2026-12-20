@@ -602,6 +602,13 @@ fn compiled_ani_single_file_transfer_keeps_binary_when_saved_and_reopened() {
     assert_eq!(unchanged_doc.unwrap().text, doc.text);
     assert_eq!(session.history.cursor, 0);
 
+    let reformatted = format!("\u{feff}\r\n  {}\r\n", doc.text.replace('\n', "\r\n  "));
+    std::fs::write(&file, reformatted).unwrap();
+    let (_, unchanged_doc) = session.import_raw_bytes(&file).unwrap();
+    assert_eq!(unchanged_doc.unwrap().text, doc.text);
+    assert_eq!(session.selected_raw, raw);
+    assert_eq!(session.history.cursor, 0);
+
     std::fs::write(&file, doc.text.replace("[FRAME MAX] 1", "[FRAME MAX] 2")).unwrap();
     assert!(session.import_raw_bytes(&file).is_err());
     assert_eq!(session.selected_raw, raw);
@@ -627,6 +634,21 @@ fn compiled_ani_single_file_transfer_keeps_binary_when_saved_and_reopened() {
     assert_eq!(reopened.read_file(legacy_path), legacy);
     session.checkout_history(0).unwrap();
     assert_eq!(session.selected_raw, raw);
+
+    let other_edit = encode_binary_ani(&raw, &doc.text.replace("[DELAY] 0", "[DELAY] 27")).unwrap();
+    let source = session.source.as_ref().unwrap().clone();
+    source
+        .write()
+        .unwrap()
+        .replace_entry(path, &other_edit)
+        .unwrap();
+    let cursor = session.history.cursor;
+    assert_eq!(
+        session.import_raw_bytes(&file).err().as_deref(),
+        Some("条目已修改，请重新载入后再导入")
+    );
+    assert_eq!(source.read().unwrap().read_file(path), other_edit);
+    assert_eq!(session.history.cursor, cursor);
 
     session.select_file(legacy_path).unwrap();
     let legacy_export = dir.path().join("plain.ani");
