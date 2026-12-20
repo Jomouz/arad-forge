@@ -36,6 +36,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/arad-forge.exe, README.md, LICENSE dist/
+          ./tools/package-third-party.ps1
       - name: Package GUI
         shell: pwsh
         run: Compress-Archive -Path dist/* -DestinationPath arad-forge-windows-x64.zip -Force
