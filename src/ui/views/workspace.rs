@@ -594,12 +594,13 @@ impl AradForgeApp {
             groups.secondary_active = false;
             groups.sync_scroll = false;
             let parked = std::mem::take(&mut groups.parked);
-            if let Some(path) = parked.path.as_deref()
-                && self.session.open_tabs.iter().any(|open| open == path)
+            let parked_path = parked.path.clone();
+            if let Some(path) = parked_path
+                && self.session.open_tabs.contains(&path)
                 && matches!(parked.state, PreviewState::Text | PreviewState::Hex)
-                && !groups.drafts.contains_key(path)
+                && !groups.drafts.contains_key(&path)
             {
-                groups.views.insert(path.to_owned(), parked);
+                groups.views.insert(path, parked);
             }
         }
     }
