@@ -1236,12 +1236,9 @@ fn rename_moves_background_view_and_snapshot_path() {
     w.app.select_file(A);
     w.app.editor.select_range(Pos::new(80, 2), Pos::new(80, 2));
     w.app.select_file(B);
-    w.app.session.source_clone().unwrap().write().unwrap()
-        .replace_entry(RENAMED, &b"alpha\n".repeat(200)).unwrap();
     w.app.document_groups.rename_paths(&[(A.into(), RENAMED.into())]);
-    w.app.session.open_tabs.iter_mut().for_each(|path| {
-        if path == A { *path = RENAMED.into(); }
-    });
-    w.app.select_file(RENAMED);
-    assert_eq!(w.app.editor.caret(), Pos::new(80, 2));
+    let snapshot = w.app.document_groups.views.get(RENAMED).unwrap();
+    assert_eq!(snapshot.path.as_deref(), Some(RENAMED));
+    assert_eq!(snapshot.editor.caret(), Pos::new(80, 2));
+    assert!(!w.app.document_groups.views.contains_key(A));
 }
