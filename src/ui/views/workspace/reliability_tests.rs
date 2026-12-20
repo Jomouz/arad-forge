@@ -1273,7 +1273,7 @@ fn three_large_tables_restore_after_decode_eviction() {
 
 #[test]
 fn dragging_last_secondary_tab_back_preserves_left_document_view() {
-    let mut w = Workbench::new(&[(A, &b"alpha\\n".repeat(200)), (B, b"beta")]);
+    let mut w = Workbench::new(&[(A, &b"alpha\n".repeat(200)), (B, b"beta")]);
     w.app.select_file(A);
     w.app.editor.select_range(Pos::new(73, 2), Pos::new(73, 2));
     w.app.select_file(B);
