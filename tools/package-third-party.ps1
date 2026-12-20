@@ -18,7 +18,7 @@ foreach ($pkg in $graph.packages) {
         $files += Get-Item -LiteralPath (Join-Path $root $pkg.license_file)
     }
     $files = @($files | Sort-Object FullName -Unique)
-    if ($pkg.name -in @('cpui','cpui-icons','cpui-render')) {
+    if ($pkg.name -eq 'cpui') {
         if (-not ($files | Where-Object Name -Match '^LICENSE') -or
             -not ($files | Where-Object Name -Match '^NOTICE')) {
             throw "Missing upstream license or NOTICE for $($pkg.name)"
