@@ -97,7 +97,8 @@ pub(crate) struct DocumentGroups {
     docked_placement: GroupPlacement,
     parked: ParkedDocument,
     drafts: HashMap<String, ParkedDocument>,
-    recent_large_table: Option<ParkedDocument>,
+    // Clean tabs also retain their editor (scroll, caret, folds and view state).
+    views: HashMap<String, ParkedDocument>,
     // Only a view installed by the shell may be paired with the session's bytes.
     installed_view: Option<(u64, u64, DocumentFormat)>,
     restored_caret: Option<(u64, Pos)>,
@@ -173,11 +174,13 @@ impl DocumentGroups {
         {
             *path = next.to_owned();
         }
-        if let Some(recent) = &mut self.recent_large_table
-            && let Some(path) = &mut recent.path
-            && let Some(&next) = map.get(path.as_str())
-        {
-            *path = next.to_owned();
+        for cache in [&mut self.views, &mut self.drafts] {
+            let old = std::mem::take(cache);
+            for (path, mut snapshot) in old {
+                let next = map.get(path.as_str()).copied().unwrap_or(&path).to_owned();
+                snapshot.path = Some(next.clone());
+                cache.insert(next, snapshot);
+            }
         }
     }
 }
@@ -377,23 +380,26 @@ impl AradForgeApp {
         }
 
         let switching_groups = secondary != self.document_groups.secondary_active;
-        let recent = self
-            .document_groups
-            .recent_large_table
-            .take_if(|document| document.path.as_deref() == Some(path));
+        let cached = self.document_groups.views.remove(path);
         let previous = self.session.selected_path.clone();
         let parked = switching_groups.then(|| std::mem::take(&mut self.document_groups.parked));
-        let cache_large_table = !switching_groups
-            && self.session.selected_raw.len() <= MAX_EDITOR_BYTES
-            && previous.as_ref().is_some_and(|path| path.ends_with(".str"))
-            && matches!(
-                &self.session.rendered,
-                Some(Rendered::Text { text, .. }) if text.len() <= MAX_EDITOR_BYTES
-                    && self.session.selected_raw.len().max(text.len()) >= LARGE_TABLE_BYTES
-            );
-        if let Some(path) = previous
-            && (switching_groups || self.editor.is_dirty() || cache_large_table)
-        {
+        // The inactive pane may still show a different tab than the one clicked.
+        // Keep that preview before replacing it with the previously active tab.
+        let parked = parked.and_then(|snapshot| {
+            if snapshot.path.as_deref() == Some(path) {
+                Some(snapshot)
+            } else {
+                if let Some(old_path) = snapshot.path.clone()
+                    && self.session.open_tabs.contains(&old_path)
+                    && matches!(snapshot.state, PreviewState::Text | PreviewState::Hex)
+                    && !self.document_groups.drafts.contains_key(&old_path)
+                {
+                    self.document_groups.views.insert(old_path, snapshot);
+                }
+                None
+            }
+        });
+        if let Some(path) = previous {
             let snapshot = self.park_current_document(&path);
             if snapshot.editor.is_dirty() {
                 self.document_groups.drafts.insert(path.clone(), snapshot);
@@ -402,8 +408,9 @@ impl AradForgeApp {
                 }
             } else if switching_groups {
                 self.document_groups.parked = snapshot;
-            } else {
-                self.document_groups.recent_large_table = Some(snapshot);
+            } else if matches!(snapshot.state, PreviewState::Text | PreviewState::Hex) {
+                // Retain each open tab's view until it is closed.
+                self.document_groups.views.insert(path, snapshot);
             }
         }
         self.document_groups.secondary_active = secondary;
@@ -416,21 +423,36 @@ impl AradForgeApp {
         let doc = self
             .session
             .select_file_preserving(path, |path| self.document_groups.has_draft(path));
-        let reusable_view = [parked, recent]
-            .into_iter()
-            .flatten()
-            .find(|snapshot| {
-                matches!(snapshot.state, PreviewState::Text | PreviewState::Hex)
-                    && !self.session.loading_string_table()
-                    && snapshot.path.as_deref() == Some(path)
-                    && snapshot.base.matches(&self.session)
-                    && snapshot.format == self.current_document_format()
-            })
+        let mut candidate = cached.or(parked);
+        // A cold large table is decoded asynchronously. Its placeholder cannot
+        // validate the base yet; retain the view until the decode completes.
+        if self.session.loading_string_table()
+            && let Some(snapshot) = candidate.take()
+        {
+            self.document_groups.views.insert(path.to_owned(), snapshot);
+        }
+        let reusable_view = candidate
+            .filter(|snapshot| self.view_matches_selected(snapshot, path))
             .map(|snapshot| (snapshot.editor, snapshot.active_tab));
         self.sync_editor_document_with_view(doc, reusable_view);
         if !self.editor.is_dirty() {
             self.sync_convenience_to_ui();
         }
+    }
+
+    fn view_matches_selected(&self, snapshot: &ParkedDocument, path: &str) -> bool {
+        matches!(snapshot.state, PreviewState::Text | PreviewState::Hex)
+            && snapshot.path.as_deref() == Some(path)
+            && snapshot.base.matches(&self.session)
+            && snapshot.format == self.current_document_format()
+    }
+
+    // Called only after the background decoder has installed the final bytes.
+    pub(crate) fn take_decoded_view(&mut self) -> Option<(CodeEditor, usize)> {
+        let path = self.session.selected_path.as_ref()?.clone();
+        let snapshot = self.document_groups.views.remove(&path)?;
+        self.view_matches_selected(&snapshot, &path)
+            .then_some((snapshot.editor, snapshot.active_tab))
     }
 
     fn selected_entry_unchanged(&self, path: &str) -> bool {
@@ -549,14 +571,9 @@ impl AradForgeApp {
 
     pub(crate) fn prune_document_groups(&mut self) {
         let groups = &mut self.document_groups;
-        if groups.recent_large_table.as_ref().is_some_and(|snapshot| {
-            snapshot
-                .path
-                .as_ref()
-                .is_some_and(|path| !self.session.open_tabs.contains(path))
-        }) {
-            groups.recent_large_table = None;
-        }
+        groups
+            .views
+            .retain(|path, _| self.session.open_tabs.contains(path));
         groups
             .secondary_tabs
             .retain(|path| self.session.open_tabs.contains(path));
@@ -579,7 +596,15 @@ impl AradForgeApp {
             groups.secondary_active = false;
             groups.sync_scroll = false;
             if groups.parked.path.is_some() {
-                groups.parked = ParkedDocument::default();
+                let parked = std::mem::take(&mut groups.parked);
+                let parked_path = parked.path.clone();
+                if let Some(path) = parked_path
+                    && self.session.open_tabs.contains(&path)
+                    && matches!(parked.state, PreviewState::Text | PreviewState::Hex)
+                    && !groups.drafts.contains_key(&path)
+                {
+                    groups.views.insert(path, parked);
+                }
             }
         }
     }

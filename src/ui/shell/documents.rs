@@ -300,7 +300,8 @@ impl AradForgeApp {
         if let Some(doc) = self.session.poll_string_tables()
             && !self.session.loading_string_table()
         {
-            self.sync_editor_document(Some(doc));
+            let view = self.take_decoded_view();
+            self.sync_editor_document_with_view(Some(doc), view);
         }
         if self.session.loading_string_table() {
             ui.request_repaint_after(Duration::from_millis(16));
