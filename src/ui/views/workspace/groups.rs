@@ -146,12 +146,19 @@ impl AradForgeApp {
             if path.is_none() && group.parked.path.is_none() {
                 return;
             }
-            // Do not decode a large string table a second time when it was
-            // the tab immediately preceding the one being split off.
-            self.document_groups.parked = self
-                .document_groups
-                .recent_large_table
-                .take_if(|recent| recent.path == path)
+            // A split preview must reuse the same per-path view as the editor.
+            // Preserve the previous preview before replacing it.
+            let previous = std::mem::take(&mut self.document_groups.parked);
+            if let Some(old_path) = previous.path.clone()
+                && self.session.open_tabs.contains(&old_path)
+                && matches!(previous.state, PreviewState::Text | PreviewState::Hex)
+                && !self.document_groups.drafts.contains_key(&old_path)
+            {
+                self.document_groups.views.insert(old_path, previous);
+            }
+            self.document_groups.parked = path
+                .as_ref()
+                .and_then(|path| self.document_groups.views.remove(path))
                 .unwrap_or_else(|| ParkedDocument {
                     path,
                     ..Default::default()
