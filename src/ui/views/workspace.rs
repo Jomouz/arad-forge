@@ -595,14 +595,16 @@ impl AradForgeApp {
         if groups.secondary_tabs.is_empty() {
             groups.secondary_active = false;
             groups.sync_scroll = false;
-            let parked = std::mem::take(&mut groups.parked);
-            let parked_path = parked.path.clone();
-            if let Some(path) = parked_path
-                && self.session.open_tabs.contains(&path)
-                && matches!(parked.state, PreviewState::Text | PreviewState::Hex)
-                && !groups.drafts.contains_key(&path)
-            {
-                groups.views.insert(path, parked);
+            if groups.parked.path.is_some() {
+                let parked = std::mem::take(&mut groups.parked);
+                let parked_path = parked.path.clone();
+                if let Some(path) = parked_path
+                    && self.session.open_tabs.contains(&path)
+                    && matches!(parked.state, PreviewState::Text | PreviewState::Hex)
+                    && !groups.drafts.contains_key(&path)
+                {
+                    groups.views.insert(path, parked);
+                }
             }
         }
     }

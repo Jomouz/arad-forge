@@ -1313,3 +1313,33 @@ fn dragging_last_secondary_tab_back_preserves_left_document_view() {
     assert_eq!(w.app.session.selected_path.as_deref(), Some(A));
     assert_eq!(w.app.editor.caret(), Pos::new(73, 2));
 }
+
+#[test]
+fn cross_group_switch_preserves_previous_preview() {
+    const C: &str = "etc/c.etc";
+    let mut w = Workbench::new(&[(A, &b"alpha\n".repeat(200)), (B, b"beta"), (C, b"gamma")]);
+    w.app.select_file(A);
+    w.app.editor.select_range(Pos::new(73, 2), Pos::new(73, 2));
+    w.app.select_file(B);
+    w.app.select_file(C);
+    w.app.select_file(A);
+    w.settle();
+
+    // Move B using the real drag path; A remains the left-hand preview.
+    w.press("b.etc");
+    w.ctx.input.pointer = Some((1180., 350.));
+    w.settle();
+    w.release();
+    assert!(w.app.document_groups.contains(B));
+    assert_eq!(w.app.session.selected_path.as_deref(), Some(B));
+    assert_eq!(w.app.document_groups.preview().path.as_deref(), Some(A));
+
+    // Clicking C from the other group must park A before switching previews.
+    w.click("c.etc");
+    w.settle();
+    assert_eq!(w.app.session.selected_path.as_deref(), Some(C));
+    w.click("a.etc");
+    w.settle();
+    assert_eq!(w.app.session.selected_path.as_deref(), Some(A));
+    assert_eq!(w.app.editor.caret(), Pos::new(73, 2));
+}
