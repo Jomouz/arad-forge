@@ -22,7 +22,7 @@ pub use history::{
     CheckoutAction, EditHistory, HistoryActor, HistoryKind, HistoryStep, NewHistoryStep,
     StepMutation, summarize_text_diff,
 };
-pub use jobs::{AppEvent, JobRunner, OpenedArchive};
+pub use jobs::{AppEvent, JobRunner, OpenedArchive, SavedArchive};
 pub use media::{MediaPreview, MediaPreviewService, PreviewFrame};
 pub use prefs::UserPrefs;
 pub use session::{

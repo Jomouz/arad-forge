@@ -1181,6 +1181,87 @@ fn compact_nkpi_path_index_resolves_first_duplicate_and_checks_the_full_name() {
 }
 
 #[test]
+fn nkpi_verified_copy_preserves_untouched_payload_issues_after_edit_and_undo() {
+    use crate::fixtures::drain_until_idle;
+    use arad_forge::service::{AppEvent, EditOutcome, JobRunner, WorkspaceSession};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.pvf");
+    let unchanged = dir.path().join("unchanged.pvf");
+    let edited = dir.path().join("edited.pvf");
+    let background = dir.path().join("background.pvf");
+    let rebuilt = dir.path().join("rebuilt.pvf");
+    let script = [5, 0xff, 0xff, 0xff, 0xff, 9, 1, 0, 0, 0];
+    let mut original = nkpi_fixture(
+        false,
+        false,
+        ["script.skl", "neighbor.bin", "note.txt"],
+        &script,
+        &[0xff, 0xfe, b'a', 0, 0, 0],
+    );
+    // Put the unchanged script after the row that will be deleted.
+    let (first, rest) = original[48..96].split_at_mut(24);
+    first.swap_with_slice(rest);
+    std::fs::write(&input, &original).unwrap();
+    let source = Source::open(&input, EncodingChoice::Auto).unwrap();
+    assert_eq!(source.verify().bad_count, 2);
+
+    let mut session = WorkspaceSession::for_cli(source, false);
+    session.select_file("note.txt").unwrap();
+    assert!(matches!(
+        session.apply_edit("edited"),
+        EditOutcome::Applied { .. }
+    ));
+    session.checkout_history(0).unwrap();
+    let report = session.save_verified_copy(&unchanged).unwrap();
+    assert!(report.contains("bad=2"), "{report}");
+    assert_eq!(std::fs::read(&unchanged).unwrap(), original);
+
+    session.checkout_history(1).unwrap();
+    let report = session.save_verified_copy(&edited).unwrap();
+    assert!(report.contains("bad=2"), "{report}");
+    let mut reopened = Source::open(&edited, EncodingChoice::Auto).unwrap();
+    assert_eq!(reopened.verify().bad_count, 2);
+    assert_eq!(reopened.read_file("script.skl"), script);
+    assert_eq!(reopened.read_file("neighbor.bin"), b"keep");
+    assert_eq!(reopened.read_file("other.bin"), b"another");
+    let edited_text: Vec<_> = [0xff, 0xfe]
+        .into_iter()
+        .chain("edited\0".encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    assert_eq!(reopened.read_file("note.txt"), edited_text);
+    assert!(
+        reopened
+            .replace_entry("script.skl", &[5, 0xfe, 0xff, 0xff, 0xff])
+            .is_err()
+    );
+
+    let mut jobs = JobRunner::new();
+    assert!(jobs.spawn_save(session.source_clone().unwrap(), background.clone(), || {}));
+    let events = drain_until_idle(&mut jobs);
+    let [AppEvent::SaveFinished(Ok(saved))] = events.as_slice() else {
+        panic!("expected one successful save result");
+    };
+    assert_eq!(saved.path, background);
+    assert_eq!(saved.preserved_payload_issues, 2);
+    let toast = session
+        .apply_event(events.into_iter().next().unwrap())
+        .unwrap();
+    assert!(toast.contains("已有的 2 处异常"), "{toast}");
+
+    session
+        .delete_tree_entries(false, "neighbor.bin", &[], &[])
+        .unwrap();
+    session.save_verified_copy(&rebuilt).unwrap();
+    let rebuilt = Source::open(&rebuilt, EncodingChoice::Auto).unwrap();
+    assert_eq!(rebuilt.verify().bad_count, 2);
+    assert_eq!(rebuilt.read_file("script.skl"), script);
+    assert_eq!(rebuilt.read_file("note.txt"), edited_text);
+    assert!(rebuilt.entry_size("neighbor.bin").is_none());
+    assert_eq!(std::fs::read(&input).unwrap(), original);
+}
+
+#[test]
 fn nkpi_edit_reopens_compact_groups_and_restores_history() {
     use std::sync::{Arc, RwLock};
 

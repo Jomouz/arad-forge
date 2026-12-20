@@ -192,13 +192,13 @@ pub(crate) fn write_entry_copy(
     .map_err(|error| error.message)
 }
 
-fn write_verified_archive_copy(
+fn write_verified_archive_copy<T>(
     source: Option<&std::path::Path>,
     dest: &std::path::Path,
     publish: Publish,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
-    verify: impl FnOnce(&std::path::Path) -> Result<(), String>,
-) -> Result<(), ArchiveSaveError> {
+    verify: impl FnOnce(&std::path::Path) -> Result<T, String>,
+) -> Result<T, ArchiveSaveError> {
     use std::path::Path;
 
     check_output_source(source, dest)?;
@@ -237,7 +237,7 @@ fn write_verified_archive_copy(
         .sync_all()
         .map_err(|e| ArchiveSaveError::io("sync", "同步封包失败", e))?;
     let temp = temp.into_temp_path();
-    verify(&temp)
+    let verified = verify(&temp)
         .map_err(|e| ArchiveSaveError::new("verify_output", format!("输出封包校验失败: {e}")))?;
     check_output_source(source, dest)?;
     if let Publish::BackUp(version) = publish {
@@ -247,7 +247,8 @@ fn write_verified_archive_copy(
         Publish::Replace | Publish::BackUp(_) => temp.persist(dest),
         Publish::New => temp.persist_noclobber(dest),
     };
-    result.map_err(|e| ArchiveSaveError::io("publish", "发布封包失败", e.error))
+    result.map_err(|e| ArchiveSaveError::io("publish", "发布封包失败", e.error))?;
+    Ok(verified)
 }
 
 #[cfg(test)]
@@ -303,7 +304,7 @@ mod tests {
             &dest,
             Publish::BackUp(version),
             |_| Err(std::io::Error::other("simulated disk write failure")),
-            |_| unreachable!(),
+            |_| -> Result<(), String> { unreachable!() },
         )
         .unwrap_err();
         assert_eq!(write_failure.stage, "write");
@@ -330,7 +331,7 @@ mod tests {
             &dest,
             Publish::BackUp(version),
             |_| unreachable!("a stale destination must be rejected before writing"),
-            |_| unreachable!(),
+            |_| -> Result<(), String> { unreachable!() },
         )
         .unwrap_err();
         assert_eq!(stale.stage, "destination_changed");

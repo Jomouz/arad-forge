@@ -2915,7 +2915,7 @@ mod tests {
         );
         done.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
-            matches!(jobs.poll().as_slice(), [AppEvent::SaveFinished(Ok(path))] if path == &output)
+            matches!(jobs.poll().as_slice(), [AppEvent::SaveFinished(Ok(saved))] if saved.path == output)
         );
         assert_eq!(reader.read_file("new.bin"), [1, 2, 3]);
     }

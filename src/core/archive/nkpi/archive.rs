@@ -100,6 +100,12 @@ pub struct NkpiEntry {
     pub original_index: Option<usize>,
 }
 
+#[derive(Debug)]
+pub(in crate::core::archive) struct NkpiSaveReport {
+    pub groups: usize,
+    pub preserved_payload_issues: usize,
+}
+
 /// Removed NKPI entry snapshot preserved for lossless undo/redo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "gui", derive(serde::Serialize, serde::Deserialize))]
@@ -1117,25 +1123,28 @@ impl NkpiArchive {
         progress: &AtomicU32,
         publish: Publish,
         deleted_paths: &[String],
-    ) -> Result<usize, crate::core::archive::ArchiveSaveError> {
+    ) -> Result<NkpiSaveReport, crate::core::archive::ArchiveSaveError> {
         if !self.can_edit() {
             return Err("NKPI 布局不完整，无法另存".into());
         }
         if !self.has_edits() {
-            super::super::write_verified_archive_copy(
+            let preserved_payload_issues = super::super::write_verified_archive_copy(
                 Some(&self.path),
                 out,
                 publish,
                 |file| file.write_all(&self.mmap),
                 |path| match publish {
-                    Publish::Replace => Ok(()),
+                    Publish::Replace => Ok(0),
                     Publish::New | Publish::BackUp(_) => {
-                        self.verify_saved(path, self.groups.len(), deleted_paths)
+                        self.verify_unedited_copy(path, deleted_paths)
                     }
                 },
             )?;
             progress.store(100, Ordering::Relaxed);
-            return Ok(self.groups.len());
+            return Ok(NkpiSaveReport {
+                groups: self.groups.len(),
+                preserved_payload_issues,
+            });
         }
         if self.structure_modified() {
             return self.save_rebuilt_with_deleted(out, progress, publish, deleted_paths);
@@ -1192,7 +1201,7 @@ impl NkpiArchive {
             }
         }
 
-        super::super::write_verified_archive_copy(
+        let preserved_payload_issues = super::super::write_verified_archive_copy(
             Some(&self.path),
             out,
             publish,
@@ -1235,10 +1244,13 @@ impl NkpiArchive {
                 writer.write_all(&boundaries)?;
                 writer.flush()
             },
-            |path| self.verify_saved(path, self.groups.len(), deleted_paths),
+            |path| self.verify_saved(path, self.groups.len(), needs_pool_rewrite, deleted_paths),
         )?;
         progress.store(100, Ordering::Relaxed);
-        Ok(self.groups.len())
+        Ok(NkpiSaveReport {
+            groups: self.groups.len(),
+            preserved_payload_issues,
+        })
     }
 
     fn save_rebuilt_with_deleted(
@@ -1247,7 +1259,7 @@ impl NkpiArchive {
         progress: &AtomicU32,
         publish: Publish,
         deleted_paths: &[String],
-    ) -> Result<usize, crate::core::archive::ArchiveSaveError> {
+    ) -> Result<NkpiSaveReport, crate::core::archive::ArchiveSaveError> {
         if !self.supports_tree_ops() {
             return Err("当前 NKPI 封包布局不支持重建目录表".into());
         }
@@ -1386,7 +1398,7 @@ impl NkpiArchive {
             new_table[row + 20..row + 24].copy_from_slice(&entry.data_type.to_le_bytes());
         }
 
-        super::super::write_verified_archive_copy(
+        let preserved_payload_issues = super::super::write_verified_archive_copy(
             Some(&self.path),
             out,
             publish,
@@ -1488,59 +1500,94 @@ impl NkpiArchive {
                 writer.write_all(&boundaries)?;
                 writer.flush()
             },
-            |path| self.verify_saved(path, new_group_count, deleted_paths),
+            |path| self.verify_saved(path, new_group_count, needs_pool_rewrite, deleted_paths),
         )?;
         progress.store(100, Ordering::Relaxed);
-        Ok(new_group_count)
+        Ok(NkpiSaveReport {
+            groups: new_group_count,
+            preserved_payload_issues,
+        })
+    }
+
+    fn verify_unedited_copy(&self, path: &Path, deleted_paths: &[String]) -> Result<usize, String> {
+        let reopened = Self::open_with_encoding(path, EncodingChoice::Fixed(self.ansi_encoding))?;
+        if self.mmap[..] != reopened.mmap[..] {
+            return Err("NKPI 无改动副本与源包字节不一致".into());
+        }
+        reopened.check_deleted_paths(deleted_paths)?;
+        let report = reopened.verify_all();
+        if report.ok_groups != self.group_count {
+            return Err(report.group_error(self.group_count));
+        }
+        // The bytes and declared group bounds are identical. Any remaining issues
+        // are already present in the source entry data.
+        Ok(report.invalid_entries + report.bad_string_refs)
     }
 
     fn verify_saved(
         &self,
         path: &Path,
         expected_groups: usize,
+        pools_rewritten: bool,
         deleted_paths: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         let reopened = Self::open_with_encoding(path, EncodingChoice::Fixed(self.ansi_encoding))?;
-        let report = reopened.verify_all();
         if !reopened.can_edit()
             || (self.supports_tree_ops() && !reopened.supports_tree_ops())
             || reopened.file_count != self.entries.len()
             || reopened.group_count != expected_groups
             || reopened.has_guard != self.has_guard
-            || report.ok_groups != expected_groups
-            || report.invalid_entries != 0
-            || report.bad_string_refs != 0
+            || reopened.cipher != self.cipher
+            || reopened.codepage != self.codepage
         {
-            return Err("NKPI 头、组结构或字符串引用未通过回读校验".into());
+            return Err("NKPI 头或目录结构未通过回读校验".into());
         }
-        if self.structure_modified() {
-            let mut orig_path = String::new();
+        let (ansi_len, wide_len) = if pools_rewritten {
+            (self.str_a.len(), self.str_w.len())
+        } else {
+            (self.base_str_a_len, self.base_str_w_len)
+        };
+        if self.str_a.get(..ansi_len) != Some(reopened.str_a.as_slice())
+            || reopened.str_w.len() != wide_len
+            || !self.str_w.matches_prefix(&reopened.str_w, wide_len)
+        {
+            return Err("NKPI 字符串池未通过回读校验".into());
+        }
+        // Appending strings can change how an existing pool ID resolves. Compare
+        // paths whenever the pool or the workspace directory has changed.
+        if pools_rewritten || self.structure_modified() {
+            let mut expected_path = String::new();
             let mut saved_path = String::new();
-            for (index, original) in self.entries.iter().enumerate() {
-                let saved = &reopened.entries[index];
-                self.path_index.write_path(index, &mut orig_path);
+            for index in 0..self.entries.len() {
+                self.path_index.write_path(index, &mut expected_path);
                 reopened.path_index.write_path(index, &mut saved_path);
-                if saved_path != orig_path
-                    || saved.data_type != original.data_type
-                    || saved.data_size != self.current_size(original)
-                {
-                    return Err(format!("NKPI 结构性保存行校验不一致: {orig_path}"));
+                if saved_path != expected_path {
+                    return Err(format!("NKPI 条目路径回读不一致: {expected_path}"));
                 }
             }
         }
-        for (&index, bytes) in &self.edits {
-            let original = &self.entries[index];
-            let saved = &reopened.entries[index];
-            let orig_path = self.path_index.path_string(index);
-            let saved_path = reopened.path_index.path_string(index);
-            if saved_path != orig_path
-                || saved.data_type != original.data_type
-                || reopened.read_data(saved) != *bytes
-            {
-                return Err(format!("NKPI 条目回读不一致: {orig_path}"));
-            }
+        reopened.check_deleted_paths(deleted_paths)?;
+        let (report, mismatch) = reopened.verify_contents(Some(self));
+        if report.ok_groups != expected_groups {
+            return Err(report.group_error(expected_groups));
         }
-        if let Some(rm) = deleted_paths.iter().find(|p| reopened.find(p).is_some()) {
+        if let Some(index) = mismatch {
+            return Err(format!(
+                "NKPI 条目回读不一致: {}",
+                self.path_index.path_string(index)
+            ));
+        }
+        if report.invalid_entries != 0 || report.bad_string_refs != 0 {
+            return Err(format!(
+                "NKPI 回读校验有新增异常（条目 {}，字符串引用 {}）",
+                report.invalid_entries, report.bad_string_refs
+            ));
+        }
+        Ok(report.preserved_payload_issues)
+    }
+
+    fn check_deleted_paths(&self, deleted_paths: &[String]) -> Result<(), String> {
+        if let Some(rm) = deleted_paths.iter().find(|p| self.find(p).is_some()) {
             return Err(format!("已删除的条目仍出现在输出 NKPI 封包中: {rm}"));
         }
         Ok(())
@@ -1616,6 +1663,13 @@ impl NkpiArchive {
 
     /// Verifies every group, entry range, and type-1 token string reference in parallel.
     pub(crate) fn verify_all(&self) -> NkpiVerification {
+        self.verify_contents(None).0
+    }
+
+    fn verify_contents(&self, source: Option<&Self>) -> (NkpiVerification, Option<usize>) {
+        let expanded_pool_source = source.filter(|source| {
+            self.str_a.len() > source.base_str_a_len || self.str_w.len() > source.base_str_w_len
+        });
         let mut by_group: Vec<Vec<usize>> = vec![Vec::new(); self.groups.len()];
         let mut new_entries = Vec::new();
         let mut invalid_entries = 0;
@@ -1629,57 +1683,80 @@ impl NkpiArchive {
             }
         }
 
-        let mut report = (0..self.groups.len())
+        let (mut report, mismatch) = by_group
             .into_par_iter()
-            .fold(NkpiVerification::default, |mut report, group| {
-                let Some(chunk) = self.decompress_chunk_uncached(group) else {
-                    report.inflate_errors += 1;
-                    return report;
-                };
-                report.total_bytes += chunk.len() as u64;
-                if chunk.len() == self.groups[group].1 {
-                    report.ok_groups += 1;
-                } else {
-                    report.size_errors += 1;
-                }
-                for &index in &by_group[group] {
-                    let entry = &self.entries[index];
-                    let end = entry.data_offset.saturating_add(entry.data_size);
-                    let Some(original) = chunk.get(entry.data_offset..end) else {
-                        report.invalid_entries += 1;
-                        continue;
-                    };
-                    if !(0..=4).contains(&entry.data_type) {
-                        report.invalid_entries += 1;
-                        continue;
-                    }
-                    if entry.data_type == 4 {
-                        let bytes = self.edits.get(&index).map_or(original, Vec::as_slice);
-                        if bytes.len() <= 4 {
-                            report.invalid_entries += 1;
-                        }
-                        continue;
-                    }
-                    let bytes = self.edits.get(&index).map_or(original, Vec::as_slice);
-                    if entry.data_type != 1
-                        && !(entry.data_type == 0 && super::decompiler::is_nkpi_script(bytes))
+            .enumerate()
+            .map_init(
+                || (Vec::new(), Decompress::new(true), Vec::new()),
+                |(compressed, inflater, chunk), (group, rows)| {
+                    let mut report = NkpiVerification::default();
+                    if self
+                        .decompress_chunk_into(group, compressed, inflater, chunk)
+                        .is_none()
                     {
-                        continue;
+                        report.inflate_errors += 1;
+                        return (report, None);
                     }
-                    let Some((_, tokens)) = split_token_stream(bytes) else {
-                        report.invalid_entries += 1;
-                        continue;
-                    };
-                    let (pairs_ok, bad_refs) =
-                        validate_nkpi_script_tokens(tokens, |id| self.is_valid_string_id(id));
-                    if !pairs_ok {
-                        report.invalid_entries += 1;
+                    report.total_bytes += chunk.len() as u64;
+                    if chunk.len() == self.groups[group].1 {
+                        report.ok_groups += 1;
+                    } else {
+                        report.size_errors += 1;
                     }
-                    report.bad_string_refs += bad_refs;
-                }
-                report
-            })
-            .reduce(NkpiVerification::default, NkpiVerification::merge);
+                    if let Some(source) = source
+                        && let Err(index) = self.compare_saved_group(source, group, chunk, &rows)
+                    {
+                        return (report, Some(index));
+                    }
+                    for index in rows {
+                        let entry = &self.entries[index];
+                        let end = entry.data_offset.saturating_add(entry.data_size);
+                        let Some(original) = chunk.get(entry.data_offset..end) else {
+                            report.invalid_entries += 1;
+                            continue;
+                        };
+                        let bytes = self.edits.get(&index).map_or(original, Vec::as_slice);
+                        let (invalid, bad_refs) = if let Some(source) = expanded_pool_source
+                            && !source.edits.contains_key(&index)
+                        {
+                            // An out-of-range ID must not acquire a target in an untouched script.
+                            let mut rebound = false;
+                            let issues = Self::payload_issues(entry.data_type, bytes, |id| {
+                                let valid = self.is_valid_string_id(id);
+                                rebound |= valid
+                                    && !string_id_in_bounds(
+                                        id,
+                                        source.base_str_a_len,
+                                        source.base_str_w_len,
+                                    );
+                                valid
+                            });
+                            if rebound {
+                                return (report, Some(index));
+                            }
+                            issues
+                        } else {
+                            Self::payload_issues(entry.data_type, bytes, |id| {
+                                self.is_valid_string_id(id)
+                            })
+                        };
+                        let issues = usize::from(invalid) + bad_refs;
+                        if issues > 0
+                            && source.is_some_and(|source| !source.edits.contains_key(&index))
+                        {
+                            report.preserved_payload_issues += issues;
+                        } else {
+                            report.invalid_entries += usize::from(invalid);
+                            report.bad_string_refs += bad_refs;
+                        }
+                    }
+                    (report, None)
+                },
+            )
+            .reduce(
+                || (NkpiVerification::default(), None),
+                |(left, a), (right, b)| (left.merge(right), a.into_iter().chain(b).min()),
+            );
         report.invalid_entries += invalid_entries;
         for index in new_entries {
             let entry = &self.entries[index];
@@ -1688,32 +1765,93 @@ impl NkpiArchive {
                 continue;
             };
             report.total_bytes += bytes.len() as u64;
-            if !(0..=4).contains(&entry.data_type) {
-                report.invalid_entries += 1;
-                continue;
-            }
-            if entry.data_type == 4 {
-                if bytes.len() <= 4 {
-                    report.invalid_entries += 1;
-                }
-                continue;
-            }
-            if entry.data_type == 1
-                || (entry.data_type == 0 && super::decompiler::is_nkpi_script(bytes))
+            let (invalid, bad_refs) =
+                Self::payload_issues(entry.data_type, bytes, |id| self.is_valid_string_id(id));
+            report.invalid_entries += usize::from(invalid);
+            report.bad_string_refs += bad_refs;
+        }
+        (report, mismatch)
+    }
+
+    fn payload_issues(
+        data_type: i32,
+        bytes: &[u8],
+        is_valid_id: impl FnMut(i32) -> bool,
+    ) -> (bool, usize) {
+        match data_type {
+            1 => (),
+            0 if super::decompiler::is_nkpi_script(bytes) => (),
+            0 | 2 | 3 => return (false, 0),
+            4 => return (bytes.len() <= 4, 0),
+            _ => return (true, 0),
+        }
+        let Some((_, tokens)) = split_token_stream(bytes) else {
+            return (true, 0);
+        };
+        let (pairs_ok, bad_refs) = validate_nkpi_script_tokens(tokens, is_valid_id);
+        (!pairs_ok, bad_refs)
+    }
+
+    // Reuse the decoded output for byte-identical solid groups. A rebuilt group
+    // can draw from only one source group, so it needs at most one extra inflate.
+    fn compare_saved_group(
+        &self,
+        source: &Self,
+        group: usize,
+        chunk: &[u8],
+        rows: &[usize],
+    ) -> Result<(), usize> {
+        let source_group = rows.iter().find_map(|&index| {
+            let entry = &source.entries[index];
+            entry.original_index.map(|_| entry.chunk_index)
+        });
+        let same_compressed = source_group.is_some_and(|old_group| {
+            self.groups[group].1 == source.groups[old_group].1
+                && self
+                    .compressed_range(group)
+                    .zip(source.compressed_range(old_group))
+                    .is_some_and(|(saved, original)| self.mmap[saved] == source.mmap[original])
+        });
+        let mut original_chunk = None;
+        for &index in rows {
+            let saved = &self.entries[index];
+            let expected = &source.entries[index];
+            let edit = source.edits.get(&index);
+            if (saved.name_id, saved.dir_id, saved.data_type)
+                != (expected.name_id, expected.dir_id, expected.data_type)
+                || saved.data_size != edit.map_or(expected.data_size, Vec::len)
             {
-                let Some((_, tokens)) = split_token_stream(bytes) else {
-                    report.invalid_entries += 1;
-                    continue;
-                };
-                let (pairs_ok, bad_refs) =
-                    validate_nkpi_script_tokens(tokens, |id| self.is_valid_string_id(id));
-                if !pairs_ok {
-                    report.invalid_entries += 1;
+                return Err(index);
+            }
+            let saved_range = saved.data_offset..saved.data_offset + saved.data_size;
+            let expected_bytes = if let Some(edit) = edit {
+                edit.as_slice()
+            } else {
+                if expected.original_index.is_none() || source_group != Some(expected.chunk_index) {
+                    return Err(index);
                 }
-                report.bad_string_refs += bad_refs;
+                if same_compressed && saved.data_offset == expected.data_offset {
+                    continue;
+                }
+                let old_chunk = if same_compressed {
+                    chunk
+                } else {
+                    original_chunk
+                        .get_or_insert_with(|| {
+                            source.decompress_chunk_uncached(expected.chunk_index)
+                        })
+                        .as_deref()
+                        .ok_or(index)?
+                };
+                let original_range =
+                    expected.data_offset..expected.data_offset + expected.data_size;
+                old_chunk.get(original_range).ok_or(index)?
+            };
+            if chunk.get(saved_range) != Some(expected_bytes) {
+                return Err(index);
             }
         }
-        report
+        Ok(())
     }
 
     pub fn is_valid_string_id(&self, magic_offset: i32) -> bool {
@@ -2314,16 +2452,25 @@ pub(crate) struct NkpiVerification {
     pub size_errors: usize,
     pub invalid_entries: usize,
     pub bad_string_refs: usize,
+    pub preserved_payload_issues: usize,
     pub total_bytes: u64,
 }
 
 impl NkpiVerification {
+    fn group_error(&self, expected_groups: usize) -> String {
+        format!(
+            "NKPI 分组回读校验异常（通过 {}/{expected_groups}，解压失败 {}，长度不符 {}）",
+            self.ok_groups, self.inflate_errors, self.size_errors
+        )
+    }
+
     pub(in crate::core::archive) fn merge(mut self, other: Self) -> Self {
         self.ok_groups += other.ok_groups;
         self.inflate_errors += other.inflate_errors;
         self.size_errors += other.size_errors;
         self.invalid_entries += other.invalid_entries;
         self.bad_string_refs += other.bad_string_refs;
+        self.preserved_payload_issues += other.preserved_payload_issues;
         self.total_bytes += other.total_bytes;
         self
     }
@@ -2333,7 +2480,7 @@ impl NkpiVerification {
 /// (`op` in `3..=8 | 10`). Returns `(pairs_ok, bad_string_ref_count)`.
 pub(in crate::core::archive) fn validate_nkpi_script_tokens(
     tokens: &[[u8; 5]],
-    is_valid_id: impl Fn(i32) -> bool,
+    mut is_valid_id: impl FnMut(i32) -> bool,
 ) -> (bool, usize) {
     let mut pairs_ok = true;
     let mut bad_refs = 0usize;
@@ -3002,15 +3149,18 @@ pub(in crate::core::archive) fn is_valid_pool_string_id(
     str_w: &WideStringPool,
     magic_offset: i32,
 ) -> bool {
+    string_id_in_bounds(magic_offset, str_a.len(), str_w.len())
+}
+
+fn string_id_in_bounds(magic_offset: i32, ansi_len: usize, wide_len: usize) -> bool {
     if magic_offset < 0 {
         return false;
     }
     let mo = magic_offset as usize;
     if (mo & 1) != 0 {
-        str_w.is_valid_offset((mo >> 1) * 2)
+        (mo & !1) + 2 <= wide_len
     } else {
-        let start = mo >> 1;
-        start < str_a.len()
+        mo >> 1 < ansi_len
     }
 }
 
@@ -3724,8 +3874,9 @@ mod tests {
         assert_eq!(fs::read(output).unwrap(), bytes);
     }
 
-    #[test]
-    fn info_cipher_dual_pools_hsrm_root_dir_and_binary_type4_verify() {
+    const INFO_TEST_SCRIPT: [u8; 10] = [9, 1, 0, 0, 0, 9, 2, 0, 0, 0];
+
+    fn info_fixture(script: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut str_a = Vec::new();
         // Even ID 0: "root.skel", even ID 20 (byte 10): "dir"
         str_a.extend_from_slice(b"root.skel\0");
@@ -3782,9 +3933,9 @@ mod tests {
             [off..off + len]
             .to_vec())));
 
-        // Group 0 payload: [8 bytes data_type=4 binary] + [10 bytes op 9 i64 script].
+        // Group 0 payload: [8 bytes data_type=4 binary] + [data_type=1 script].
         let mut body_plain = vec![1, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
-        body_plain.extend_from_slice(&[9, 1, 0, 0, 0, 9, 2, 0, 0, 0]);
+        body_plain.extend_from_slice(script);
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(&body_plain).unwrap();
         let mut body_comp = enc.finish().unwrap();
@@ -3799,7 +3950,7 @@ mod tests {
         let mut table = Vec::new();
         for (name_id, dir_id, off, size, ty) in [
             (0i32, -1i32, 0u32, 8u32, 4i32),
-            (1i32, 20i32, 8u32, 10u32, 1i32),
+            (1i32, 20i32, 8u32, script.len() as u32, 1i32),
         ] {
             table.extend_from_slice(&name_id.to_le_bytes());
             table.extend_from_slice(&dir_id.to_le_bytes());
@@ -3827,6 +3978,88 @@ mod tests {
             &body_comp,
         ]
         .concat();
+        (raw, body_plain)
+    }
+
+    #[test]
+    fn verified_nkpi_rejects_changed_untouched_payload_in_edited_group() {
+        let (raw, _) = info_fixture(&INFO_TEST_SCRIPT);
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("info110.pvf");
+        fs::write(&input, raw).unwrap();
+
+        let altered = dir.path().join("altered.pvf");
+        let script = [1, 7, 0, 0, 0];
+        let mut unexpected = NkpiArchive::open_with_encoding(&input, EncodingChoice::Auto).unwrap();
+        unexpected.write_file_by_path("dir/a.equ", &script).unwrap();
+        unexpected
+            .write_file_by_path("root.skel", b"changed!")
+            .unwrap();
+        unexpected.save(&altered, &AtomicU32::new(0)).unwrap();
+        assert_eq!(
+            Source::open(&altered, EncodingChoice::Auto)
+                .unwrap()
+                .verify()
+                .bad_count,
+            0
+        );
+
+        let mut expected = NkpiArchive::open_with_encoding(&input, EncodingChoice::Auto).unwrap();
+        expected.write_file_by_path("dir/a.equ", &script).unwrap();
+        let error = expected.verify_saved(&altered, 1, false, &[]).unwrap_err();
+        assert!(error.contains("root.skel"), "{error}");
+    }
+
+    #[test]
+    fn verified_nkpi_rejects_path_changes_from_appended_strings() {
+        let (mut raw, _) = info_fixture(&INFO_TEST_SCRIPT);
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.pvf");
+        let output = dir.path().join("output.pvf");
+        // This wide directory ID is initially just beyond the string pool.
+        raw[52..56].copy_from_slice(&13_i32.to_le_bytes());
+        fs::write(&input, raw).unwrap();
+        let mut pack = NkpiArchive::open_with_encoding(&input, EncodingChoice::Auto).unwrap();
+        assert!(pack.find("root.skel").is_some());
+
+        assert_eq!(pack.str_w.append_string("new_dir").unwrap(), 13);
+        pack.write_file_by_path("dir/a.equ", &[3, 13, 0, 0, 0])
+            .unwrap();
+        let error = pack
+            .save_diagnosed_with_deleted(&output, &AtomicU32::new(0), Publish::New, &[])
+            .unwrap_err();
+        assert_eq!(error.stage, "verify_output");
+        assert!(error.message.contains("root.skel"), "{}", error.message);
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn verified_nkpi_rejects_rebinding_untouched_script_references() {
+        for (id, added_path) in [(13, "wide-😀.equ"), (28, "ansi.equ")] {
+            let (raw, _) = info_fixture(&[3, id, 0, 0, 0]);
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("input.pvf");
+            let output = dir.path().join("output.pvf");
+            fs::write(&input, &raw).unwrap();
+            let mut pack = NkpiArchive::open_with_encoding(&input, EncodingChoice::Auto).unwrap();
+            assert!(!pack.is_valid_string_id(i32::from(id)));
+
+            pack.try_upsert_file_with_type(added_path, &[0, 57, 0, 0, 0], Some(1))
+                .unwrap();
+            assert!(pack.is_valid_string_id(i32::from(id)));
+            let error = pack
+                .save_diagnosed_with_deleted(&output, &AtomicU32::new(0), Publish::New, &[])
+                .unwrap_err();
+            assert_eq!(error.stage, "verify_output");
+            assert!(error.message.contains("dir/a.equ"), "{}", error.message);
+            assert!(!output.exists());
+            assert_eq!(fs::read(input).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn info_cipher_dual_pools_hsrm_root_dir_and_binary_type4_verify() {
+        let (raw, body_plain) = info_fixture(&INFO_TEST_SCRIPT);
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("info110.pvf");
         fs::write(&input, &raw).unwrap();

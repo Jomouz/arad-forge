@@ -98,11 +98,17 @@ pub struct CompletedSearch {
     pub(super) source: Weak<RwLock<Source>>,
 }
 
+/// A published archive and the count of existing payload issues it retains.
+pub struct SavedArchive {
+    pub path: PathBuf,
+    pub preserved_payload_issues: usize,
+}
+
 /// Asynchronous events emitted by `JobRunner` back to the frontend shell or headless host.
 pub enum AppEvent {
     ArchiveOpened(Result<Box<OpenedArchive>, String>),
     SearchFinished(CompletedSearch),
-    SaveFinished(Result<PathBuf, String>),
+    SaveFinished(Result<SavedArchive, String>),
     VerifyFinished(VerifyReport),
     DiagnosticsExported(std::io::Result<ExportStatus>),
     BackgroundFailed {
@@ -116,7 +122,7 @@ pub struct JobRunner {
     diagnostics: Diagnostics,
     open_rx: Option<Job<Result<Box<OpenedArchive>, String>>>,
     search_rx: Option<Job<CompletedSearch>>,
-    save_rx: Option<Job<Result<PathBuf, String>>>,
+    save_rx: Option<Job<Result<SavedArchive, String>>>,
     verify_rx: Option<Job<VerifyReport>>,
     diagnostics_rx: Option<Job<std::io::Result<ExportStatus>>>,
     save_progress: Option<Arc<AtomicU32>>,
@@ -515,8 +521,18 @@ impl JobRunner {
                 fields.push(("stage", Field::Label(error.stage)));
                 fields.extend(error.io.as_ref().into_iter().flat_map(io_fields));
             }
+            if let Ok(issues) = res.as_ref()
+                && *issues > 0
+            {
+                fields.push(("preserved_payload_issues", count(*issues)));
+            }
             op.finish(res.is_ok(), fields);
-            Ok(res.map(|()| out_path).map_err(|e| e.message))
+            Ok(res
+                .map(|preserved_payload_issues| SavedArchive {
+                    path: out_path,
+                    preserved_payload_issues,
+                })
+                .map_err(|e| e.message))
         }));
         self.save_progress = Some(progress);
         true

@@ -370,11 +370,6 @@ impl WideStringPool {
         self.len() == 0
     }
 
-    #[inline]
-    pub(crate) fn is_valid_offset(&self, byte_off: usize) -> bool {
-        byte_off.saturating_add(2) <= self.len()
-    }
-
     pub(crate) fn trim_cache(&self) {
         for shard in self.cache.iter() {
             shard.clear();

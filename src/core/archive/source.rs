@@ -586,7 +586,9 @@ impl Source {
         path: &Path,
         progress: &std::sync::atomic::AtomicU32,
     ) -> Result<(), String> {
-        self.save_diagnosed(path, progress).map_err(|e| e.message)
+        self.save_diagnosed(path, progress)
+            .map(|_| ())
+            .map_err(|e| e.message)
     }
 
     /// Verify the staged archive before publishing it to an unused path.
@@ -634,7 +636,7 @@ impl Source {
                 ))
             }
             Self::Nkpi(pack) => {
-                let groups = pack
+                let report = pack
                     .save_diagnosed_with_deleted(
                         output,
                         &progress,
@@ -642,6 +644,13 @@ impl Source {
                         deleted_paths,
                     )
                     .map_err(|e| e.message)?;
+                let groups = report.groups;
+                let bad = report.preserved_payload_issues;
+                if bad > 0 {
+                    return Ok(format!(
+                        "NKPI 校验: groups ok={groups}/{groups}, bad={bad}（保留源包已有的条目或字符串引用异常）"
+                    ));
+                }
                 Ok(format!(
                     "NKPI 校验: groups ok={groups}/{groups}, files ok={}, bad=0",
                     pack.entries.len()
@@ -669,9 +678,9 @@ impl Source {
         &mut self,
         path: &Path,
         progress: &std::sync::atomic::AtomicU32,
-    ) -> Result<(), super::ArchiveSaveError> {
+    ) -> Result<usize, super::ArchiveSaveError> {
         if let Self::Classic(pack) = self {
-            return pack.save_diagnosed(path, progress);
+            return pack.save_diagnosed(path, progress).map(|()| 0);
         }
         self.save_copy_diagnosed(path, progress, super::Publish::Replace, &[])
     }
@@ -682,20 +691,20 @@ impl Source {
         progress: &std::sync::atomic::AtomicU32,
         publish: super::Publish,
         deleted_paths: &[String],
-    ) -> Result<(), super::ArchiveSaveError> {
+    ) -> Result<usize, super::ArchiveSaveError> {
         match self {
             Self::Classic(pack) => pack
                 .save_impl(path, progress, publish, deleted_paths)
-                .map(|_| ()),
-            Self::Legacy(pack) => {
-                pack.save_diagnosed_with_deleted(path, progress, publish, deleted_paths)
-            }
+                .map(|_| 0),
+            Self::Legacy(pack) => pack
+                .save_diagnosed_with_deleted(path, progress, publish, deleted_paths)
+                .map(|()| 0),
             Self::Nkpi(pack) => pack
                 .save_diagnosed_with_deleted(path, progress, publish, deleted_paths)
-                .map(|_| ()),
+                .map(|report| report.preserved_payload_issues),
             Self::Protected(pack) => pack
                 .save_diagnosed_with_deleted(path, progress, publish, deleted_paths)
-                .map(|_| ()),
+                .map(|_| 0),
             _ => Err(super::ArchiveSaveError::new(
                 "unsupported",
                 "当前格式不支持另存为",

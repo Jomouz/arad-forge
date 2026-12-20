@@ -558,9 +558,10 @@ impl AradForgeApp {
                             operation: "archive.open",
                             ..
                         } => self.guard.opening = None,
-                        AppEvent::SaveFinished(result) => {
-                            self.save_finished(ui, result.as_ref().ok().cloned())
-                        }
+                        AppEvent::SaveFinished(result) => self.save_finished(
+                            ui,
+                            result.as_ref().ok().map(|saved| saved.path.clone()),
+                        ),
                         AppEvent::BackgroundFailed {
                             operation: "archive.save",
                             ..

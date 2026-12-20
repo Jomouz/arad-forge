@@ -585,10 +585,16 @@ impl WorkspaceSession {
                 self.search_result = Some(Arc::new(res));
                 None
             }
-            AppEvent::SaveFinished(Ok(out_path)) => {
-                self.logs
-                    .push(format!("[保存] 已生成 {}", out_path.display()));
-                Some(format!("已保存 {}", out_path.display()))
+            AppEvent::SaveFinished(Ok(saved)) => {
+                let mut message = format!("已保存 {}", saved.path.display());
+                if saved.preserved_payload_issues > 0 {
+                    message.push_str(&format!(
+                        "。副本保留了源包已有的 {} 处异常，可通过完整性校验查看。",
+                        saved.preserved_payload_issues
+                    ));
+                }
+                self.logs.push(format!("[保存] {message}"));
+                Some(message)
             }
             AppEvent::SaveFinished(Err(err)) => {
                 self.logs.push(format!("[错误] 保存失败: {err}"));
