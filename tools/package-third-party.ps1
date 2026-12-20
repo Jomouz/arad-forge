@@ -44,6 +44,9 @@ foreach ($file in $accesskitFiles) {
 ) | Set-Content -Encoding utf8 (Join-Path $accesskitDest 'SOURCE.txt')
 # Include all resolved packages (including build/dev dependencies) conservatively.
 $index = @()
+$accesskitFiles = @('LICENSE-MIT', 'LICENSE-APACHE', 'LICENSE.chromium', 'AUTHORS')
+$accesskitCache = @{}
+$accesskitNames = @('accesskit', 'accesskit_consumer', 'accesskit_windows', 'accesskit_winit')
 foreach ($pkg in $graph.packages) {
     if (-not $pkg.source) { continue }
     $root = Split-Path $pkg.manifest_path
@@ -55,6 +58,48 @@ foreach ($pkg in $graph.packages) {
         $files += Get-Item -LiteralPath (Join-Path $root $pkg.license_file)
     }
     $files = @($files | Sort-Object FullName -Unique)
+    if ($pkg.name -in $accesskitNames) {
+        # Fetch workspace notices at the exact revision of the published crate.
+        $vcsPath = Join-Path $root '.cargo_vcs_info.json'
+        if (-not (Test-Path -LiteralPath $vcsPath)) { throw "Missing VCS metadata: $($pkg.name)" }
+        $vcs = Get-Content -Raw -LiteralPath $vcsPath | ConvertFrom-Json
+        $rev = $vcs.git.sha1
+        if ($rev -notmatch '^[0-9a-fA-F]{40}
+        if (-not ($files | Where-Object Name -Match '^LICENSE') -or
+            -not ($files | Where-Object Name -Match '^NOTICE')) {
+            throw "Missing upstream license or NOTICE for $($pkg.name)"
+        }
+    }
+    foreach ($file in $files) {
+        $relative = [IO.Path]::GetRelativePath($root, $file.FullName)
+        $target = Join-Path $folder $relative
+        New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
+        Copy-Item -LiteralPath $file.FullName -Destination $target
+    }
+    $index += "$($pkg.name) $($pkg.version) | $($pkg.license) | $($pkg.repository)"
+}
+$index | Set-Content -Encoding utf8 (Join-Path $dest 'DEPENDENCIES.txt')
+ -or $vcs.git.dirty) {
+            throw "Invalid or dirty upstream revision: $($pkg.name)"
+        }
+        New-Item -ItemType Directory -Force $folder | Out-Null
+        foreach ($name in $accesskitFiles) {
+            $key = "$rev/$name"
+            if (-not $accesskitCache.ContainsKey($key)) {
+                $url = "https://raw.githubusercontent.com/AccessKit/accesskit/$rev/$name"
+                $body = [string](Invoke-WebRequest -Uri $url -UseBasicParsing).Content
+                if ([string]::IsNullOrWhiteSpace($body)) { throw "Empty upstream file: $url" }
+                $accesskitCache[$key] = $body
+            }
+            $accesskitCache[$key] | Set-Content -Encoding utf8 -LiteralPath (Join-Path $folder $name)
+        }
+        @(
+            "Package: $($pkg.name) $($pkg.version)"
+            "Declared license: $($pkg.license)"
+            "Upstream: https://github.com/AccessKit/accesskit/tree/$rev"
+            "Copyright holders: see AUTHORS and LICENSE.chromium for Chromium portions."
+        ) | Set-Content -Encoding utf8 -LiteralPath (Join-Path $folder 'ATTRIBUTION.txt')
+    }
     if ($pkg.name -eq 'cpui') {
         if (-not ($files | Where-Object Name -Match '^LICENSE') -or
             -not ($files | Where-Object Name -Match '^NOTICE')) {
@@ -70,3 +115,18 @@ foreach ($pkg in $graph.packages) {
     $index += "$($pkg.name) $($pkg.version) | $($pkg.license) | $($pkg.repository)"
 }
 $index | Set-Content -Encoding utf8 (Join-Path $dest 'DEPENDENCIES.txt')
+
+# Require all AccessKit notices for every resolved version, including upgrades.
+foreach ($name in $accesskitNames) {
+    $packages = @($graph.packages | Where-Object { $_.name -eq $name -and $_.source })
+    if ($packages.Count -eq 0) { throw "Missing expected dependency: $name" }
+    foreach ($pkg in $packages) {
+        $folder = Join-Path $dest ($pkg.name + '-' + $pkg.version)
+        foreach ($file in ($accesskitFiles + @('ATTRIBUTION.txt'))) {
+            $path = Join-Path $folder $file
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+                throw "Missing or empty AccessKit notice: $path"
+            }
+        }
+    }
+}
