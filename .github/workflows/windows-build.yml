@@ -59,6 +59,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: arad-forge-windows-x64.zip
+          skip-decompress: true
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
