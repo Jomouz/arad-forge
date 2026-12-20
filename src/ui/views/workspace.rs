@@ -99,7 +99,6 @@ pub(crate) struct DocumentGroups {
     drafts: HashMap<String, ParkedDocument>,
     // Clean tabs also retain their editor (scroll, caret, folds and view state).
     views: HashMap<String, ParkedDocument>,
-    recent_large_table: Option<ParkedDocument>,
     // Only a view installed by the shell may be paired with the session's bytes.
     installed_view: Option<(u64, u64, DocumentFormat)>,
     restored_caret: Option<(u64, Pos)>,
@@ -175,11 +174,13 @@ impl DocumentGroups {
         {
             *path = next.to_owned();
         }
-        if let Some(recent) = &mut self.recent_large_table
-            && let Some(path) = &mut recent.path
-            && let Some(&next) = map.get(path.as_str())
-        {
-            *path = next.to_owned();
+        for cache in [&mut self.views, &mut self.drafts] {
+            let old = std::mem::take(cache);
+            for (path, mut snapshot) in old {
+                let next = map.get(path.as_str()).copied().unwrap_or(&path).to_owned();
+                snapshot.path = Some(next.clone());
+                cache.insert(next, snapshot);
+            }
         }
     }
 }
@@ -379,23 +380,10 @@ impl AradForgeApp {
         }
 
         let switching_groups = secondary != self.document_groups.secondary_active;
-        let recent = self
-            .document_groups
-            .recent_large_table
-            .take_if(|document| document.path.as_deref() == Some(path));
         let cached = self.document_groups.views.remove(path);
         let previous = self.session.selected_path.clone();
         let parked = switching_groups.then(|| std::mem::take(&mut self.document_groups.parked));
-        let cache_large_table = !switching_groups
-            && self.session.selected_raw.len() <= MAX_EDITOR_BYTES
-            && previous.as_ref().is_some_and(|path| path.ends_with(".str"))
-            && matches!(
-                &self.session.rendered,
-                Some(Rendered::Text { text, .. }) if text.len() <= MAX_EDITOR_BYTES
-                    && self.session.selected_raw.len().max(text.len()) >= LARGE_TABLE_BYTES
-            );
         if let Some(path) = previous
-
         {
             let snapshot = self.park_current_document(&path);
             if snapshot.editor.is_dirty() {
@@ -405,8 +393,6 @@ impl AradForgeApp {
                 }
             } else if switching_groups {
                 self.document_groups.parked = snapshot;
-            } else if cache_large_table {
-                self.document_groups.recent_large_table = Some(snapshot);
             } else if matches!(snapshot.state, PreviewState::Text | PreviewState::Hex) {
                 // Retain each open tab's view until it is closed.
                 self.document_groups.views.insert(path, snapshot);
@@ -422,7 +408,7 @@ impl AradForgeApp {
         let doc = self
             .session
             .select_file_preserving(path, |path| self.document_groups.has_draft(path));
-        let reusable_view = [parked, recent, cached]
+        let reusable_view = [cached, parked]
             .into_iter()
             .flatten()
             .find(|snapshot| {
@@ -556,14 +542,6 @@ impl AradForgeApp {
     pub(crate) fn prune_document_groups(&mut self) {
         let groups = &mut self.document_groups;
         groups.views.retain(|path, _| self.session.open_tabs.contains(path));
-        if groups.recent_large_table.as_ref().is_some_and(|snapshot| {
-            snapshot
-                .path
-                .as_ref()
-                .is_some_and(|path| !self.session.open_tabs.contains(path))
-        }) {
-            groups.recent_large_table = None;
-        }
         groups
             .secondary_tabs
             .retain(|path| self.session.open_tabs.contains(path));
