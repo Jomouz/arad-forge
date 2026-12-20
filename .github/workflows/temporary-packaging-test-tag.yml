@@ -4,6 +4,7 @@ on:
     branches: [pr/windows-gui-build]
 permissions:
   contents: write
+  actions: write
 jobs:
   tag:
     runs-on: ubuntu-latest
@@ -12,3 +13,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/v0.0.0-packaging-test-1 -f sha="$GITHUB_SHA"
+      - name: Dispatch release build for test tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run windows-build.yml --repo "$GITHUB_REPOSITORY" --ref v0.0.0-packaging-test-1
