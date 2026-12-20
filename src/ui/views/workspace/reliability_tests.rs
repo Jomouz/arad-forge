@@ -1242,3 +1242,52 @@ fn rename_moves_background_view_and_snapshot_path() {
     assert_eq!(snapshot.editor.caret(), Pos::new(80, 2));
     assert!(!w.app.document_groups.views.contains_key(A));
 }
+
+#[test]
+fn three_large_tables_restore_after_decode_eviction() {
+    const X: &str = "strings/a.str";
+    const Y: &str = "strings/b.str";
+    const Z: &str = "strings/c.str";
+    let raw = b"name>value\r\n".repeat(23000);
+    let mut w = Workbench::new(&[(X, &raw), (Y, &raw), (Z, &raw)]);
+    let ready = |w: &mut Workbench| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while w.app.session.loading_string_table() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            w.frame();
+        }
+    };
+    for (path, line) in [(X, 140), (Y, 280), (Z, 420)] {
+        w.app.select_file(path);
+        ready(&mut w);
+        let pos = Pos::new(line, 3);
+        w.app.editor.select_range(pos, pos);
+    }
+    for (path, line) in [(X, 140), (Y, 280), (Z, 420)] {
+        w.app.select_file(path);
+        ready(&mut w);
+        assert_eq!(w.app.editor.caret(), Pos::new(line, 3));
+    }
+}
+
+#[test]
+fn switching_to_another_group_tab_preserves_inactive_preview() {
+    const C: &str = "etc/c.etc";
+    let mut w = Workbench::new(&[(A, &b"alpha\n".repeat(200)), (B, b"beta"), (C, b"gamma")]);
+    w.app.select_file(A);
+    w.app.select_file(B);
+    w.app.select_file(C);
+    w.app.select_file(A);
+    w.app.editor.select_range(Pos::new(73, 2), Pos::new(73, 2));
+    w.app.select_file(B);
+    w.app.document_groups.secondary_tabs.push(B.into());
+    w.app.document_groups.secondary_active = true;
+    w.settle();
+    assert_eq!(w.app.document_groups.preview().path.as_deref(), Some(A));
+    w.app.select_file(C);
+    w.settle();
+    w.app.select_file(A);
+    w.settle();
+    assert_eq!(w.app.editor.caret(), Pos::new(73, 2));
+}

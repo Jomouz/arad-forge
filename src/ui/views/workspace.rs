@@ -383,6 +383,22 @@ impl AradForgeApp {
         let cached = self.document_groups.views.remove(path);
         let previous = self.session.selected_path.clone();
         let parked = switching_groups.then(|| std::mem::take(&mut self.document_groups.parked));
+        // The inactive pane may still show a different tab than the one clicked.
+        // Keep that preview before replacing it with the previously active tab.
+        let parked = parked.and_then(|snapshot| {
+            if snapshot.path.as_deref() == Some(path) {
+                Some(snapshot)
+            } else {
+                if let Some(old_path) = snapshot.path.clone()
+                    && self.session.open_tabs.contains(&old_path)
+                    && matches!(snapshot.state, PreviewState::Text | PreviewState::Hex)
+                    && !self.document_groups.drafts.contains_key(&old_path)
+                {
+                    self.document_groups.views.insert(old_path, snapshot);
+                }
+                None
+            }
+        });
         if let Some(path) = previous {
             let snapshot = self.park_current_document(&path);
             if snapshot.editor.is_dirty() {
@@ -407,21 +423,36 @@ impl AradForgeApp {
         let doc = self
             .session
             .select_file_preserving(path, |path| self.document_groups.has_draft(path));
-        let reusable_view = [cached, parked]
-            .into_iter()
-            .flatten()
-            .find(|snapshot| {
-                matches!(snapshot.state, PreviewState::Text | PreviewState::Hex)
-                    && !self.session.loading_string_table()
-                    && snapshot.path.as_deref() == Some(path)
-                    && snapshot.base.matches(&self.session)
-                    && snapshot.format == self.current_document_format()
-            })
+        let mut candidate = cached.or(parked);
+        // A cold large table is decoded asynchronously. Its placeholder cannot
+        // validate the base yet; retain the view until the decode completes.
+        if self.session.loading_string_table() {
+            if let Some(snapshot) = candidate.take() {
+                self.document_groups.views.insert(path.to_owned(), snapshot);
+            }
+        }
+        let reusable_view = candidate
+            .filter(|snapshot| self.view_matches_selected(snapshot, path))
             .map(|snapshot| (snapshot.editor, snapshot.active_tab));
         self.sync_editor_document_with_view(doc, reusable_view);
         if !self.editor.is_dirty() {
             self.sync_convenience_to_ui();
         }
+    }
+
+    fn view_matches_selected(&self, snapshot: &ParkedDocument, path: &str) -> bool {
+        matches!(snapshot.state, PreviewState::Text | PreviewState::Hex)
+            && snapshot.path.as_deref() == Some(path)
+            && snapshot.base.matches(&self.session)
+            && snapshot.format == self.current_document_format()
+    }
+
+    // Called only after the background decoder has installed the final bytes.
+    pub(crate) fn take_decoded_view(&mut self) -> Option<(CodeEditor, usize)> {
+        let path = self.session.selected_path.as_ref()?.clone();
+        let snapshot = self.document_groups.views.remove(&path)?;
+        self.view_matches_selected(&snapshot, &path)
+            .then_some((snapshot.editor, snapshot.active_tab))
     }
 
     fn selected_entry_unchanged(&self, path: &str) -> bool {
