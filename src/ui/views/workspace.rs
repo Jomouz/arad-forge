@@ -426,10 +426,10 @@ impl AradForgeApp {
         let mut candidate = cached.or(parked);
         // A cold large table is decoded asynchronously. Its placeholder cannot
         // validate the base yet; retain the view until the decode completes.
-        if self.session.loading_string_table() {
-            if let Some(snapshot) = candidate.take() {
-                self.document_groups.views.insert(path.to_owned(), snapshot);
-            }
+        if self.session.loading_string_table()
+            && let Some(snapshot) = candidate.take()
+        {
+            self.document_groups.views.insert(path.to_owned(), snapshot);
         }
         let reusable_view = candidate
             .filter(|snapshot| self.view_matches_selected(snapshot, path))
@@ -593,8 +593,13 @@ impl AradForgeApp {
         if groups.secondary_tabs.is_empty() {
             groups.secondary_active = false;
             groups.sync_scroll = false;
-            if groups.parked.path.is_some() {
-                groups.parked = ParkedDocument::default();
+            let parked = std::mem::take(&mut groups.parked);
+            if let Some(path) = parked.path.as_deref()
+                && self.session.open_tabs.iter().any(|open| open == path)
+                && matches!(parked.state, PreviewState::Text | PreviewState::Hex)
+                && !groups.drafts.contains_key(path)
+            {
+                groups.views.insert(path.to_owned(), parked);
             }
         }
     }

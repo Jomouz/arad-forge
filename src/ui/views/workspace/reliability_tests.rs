@@ -1272,22 +1272,32 @@ fn three_large_tables_restore_after_decode_eviction() {
 }
 
 #[test]
-fn switching_to_another_group_tab_preserves_inactive_preview() {
-    const C: &str = "etc/c.etc";
-    let mut w = Workbench::new(&[(A, &b"alpha\n".repeat(200)), (B, b"beta"), (C, b"gamma")]);
-    w.app.select_file(A);
-    w.app.select_file(B);
-    w.app.select_file(C);
+fn dragging_last_secondary_tab_back_preserves_left_document_view() {
+    let mut w = Workbench::new(&[(A, &b"alpha\\n".repeat(200)), (B, b"beta")]);
     w.app.select_file(A);
     w.app.editor.select_range(Pos::new(73, 2), Pos::new(73, 2));
     w.app.select_file(B);
-    w.app.document_groups.secondary_tabs.push(B.into());
-    w.app.document_groups.secondary_active = true;
     w.settle();
+
+    // Create the split through the same tab drag/drop path used by the UI.
+    w.press("b.etc");
+    w.ctx.input.pointer = Some((1180., 350.));
+    w.settle();
+    w.release();
+    assert!(w.app.document_groups.contains(B));
     assert_eq!(w.app.document_groups.preview().path.as_deref(), Some(A));
-    w.app.select_file(C);
+    assert_eq!(w.app.document_groups.preview().editor.caret(), Pos::new(73, 2));
+
+    // Move the only secondary tab back to the left pane, collapsing the split.
+    w.press("b.etc");
+    w.ctx.input.pointer = Some((100., 350.));
     w.settle();
-    w.app.select_file(A);
+    w.release();
+    assert!(!w.app.document_groups.contains(B));
+    assert!(w.app.document_groups.secondary_tabs.is_empty());
+
+    w.click("a.etc");
     w.settle();
+    assert_eq!(w.app.session.selected_path.as_deref(), Some(A));
     assert_eq!(w.app.editor.caret(), Pos::new(73, 2));
 }
