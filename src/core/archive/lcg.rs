@@ -139,17 +139,25 @@ pub fn decrypt_guard(buf: &mut [u8]) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InflateMode {
+    SizeHint,
+    Bounded,
+    Complete,
+}
+
 fn inflate_stream_into(
     input: &[u8],
     zlib_header: bool,
     expected_size: usize,
-    enforce_size_limit: bool,
+    mode: InflateMode,
     decomp: &mut Decompress,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     decomp.reset(zlib_header);
     out.clear();
-    let initial_cap = if expected_size > 0 {
+    let bounded = !matches!(mode, InflateMode::SizeHint);
+    let initial_cap = if bounded || expected_size > 0 {
         expected_size
     } else {
         (input.len().saturating_mul(6)).saturating_add(65536)
@@ -164,7 +172,7 @@ fn inflate_stream_into(
 
     loop {
         if out.len() == out.capacity() {
-            let grow = if enforce_size_limit {
+            let grow = if bounded {
                 expected_size
                     .saturating_sub(out.len())
                     .clamp(4096, 256 * 1024)
@@ -181,14 +189,14 @@ fn inflate_stream_into(
         let consumed = (decomp.total_in() - before_in) as usize;
         let produced = (decomp.total_out() - before_out) as usize;
         in_pos += consumed;
-        if enforce_size_limit && out.len() > expected_size {
+        if bounded && out.len() > expected_size {
             return Err("解压长度超过声明的分组大小".into());
         }
         match status {
             Status::StreamEnd => break,
             Status::Ok | Status::BufError => {
                 if consumed == 0 && produced == 0 {
-                    if !enforce_size_limit && in_pos >= input.len() {
+                    if !matches!(mode, InflateMode::Complete) && in_pos >= input.len() {
                         break;
                     }
                     return Err("inflate 停滞（数据损坏或格式不支持）".into());
@@ -203,7 +211,7 @@ fn inflate_stream(
     input: &[u8],
     zlib_header: bool,
     expected_size: usize,
-    enforce_size_limit: bool,
+    mode: InflateMode,
 ) -> Result<Vec<u8>, String> {
     let mut decomp = Decompress::new(zlib_header);
     let mut out = Vec::new();
@@ -211,14 +219,15 @@ fn inflate_stream(
         input,
         zlib_header,
         expected_size,
-        enforce_size_limit,
+        mode,
         &mut decomp,
         &mut out,
     )?;
     Ok(out)
 }
 
-/// Decompresses a zlib-framed (`0x78 ...`) stream into caller-provided reusable state and buffer.
+/// Inflates into reusable state and stops if the stream exceeds the declared
+/// size. The caller checks that the decoded length matches.
 pub fn zlib_decompress_into(
     data: &[u8],
     expected_size: usize,
@@ -231,7 +240,14 @@ pub fn zlib_decompress_into(
     if data[0] != 0x78 {
         return Err(format!("无效的 zlib 头: 0x{:02X}", data[0]));
     }
-    inflate_stream_into(&data[2..], false, expected_size, false, decomp, out)
+    inflate_stream_into(
+        &data[2..],
+        false,
+        expected_size,
+        InflateMode::Bounded,
+        decomp,
+        out,
+    )
 }
 
 /// Decompresses a zlib-framed (`0x78 ...`) stream with checksum verification into reusable state.
@@ -247,10 +263,26 @@ pub fn zlib_decompress_checked_into(
     if data[0] != 0x78 {
         return Err(format!("无效的 zlib 头: 0x{:02X}", data[0]));
     }
-    if inflate_stream_into(data, true, expected_size, true, decomp, out).is_ok() {
+    if inflate_stream_into(
+        data,
+        true,
+        expected_size,
+        InflateMode::Complete,
+        decomp,
+        out,
+    )
+    .is_ok()
+    {
         return Ok(());
     }
-    inflate_stream_into(&data[2..], false, expected_size, true, decomp, out)
+    inflate_stream_into(
+        &data[2..],
+        false,
+        expected_size,
+        InflateMode::Complete,
+        decomp,
+        out,
+    )
 }
 
 /// Streams a zlib-framed (`0x78 ...`) payload through fixed-size `chunk_size` slices without
@@ -315,7 +347,7 @@ pub fn zlib_decompress(data: &[u8], expected_size: usize) -> Result<Vec<u8>, Str
     if data[0] != 0x78 {
         return Err(format!("无效的 zlib 头: 0x{:02X}", data[0]));
     }
-    inflate_stream(&data[2..], false, expected_size, false)
+    inflate_stream(&data[2..], false, expected_size, InflateMode::SizeHint)
 }
 
 /// Verifies standard zlib header + Adler-32 checksum first, falling back to raw inflate if needed.
@@ -326,8 +358,8 @@ pub fn zlib_decompress_checked(data: &[u8], expected_size: usize) -> Result<Vec<
     if data[0] != 0x78 {
         return Err(format!("无效的 zlib 头: 0x{:02X}", data[0]));
     }
-    match inflate_stream(data, true, expected_size, true) {
+    match inflate_stream(data, true, expected_size, InflateMode::Complete) {
         Ok(v) => Ok(v),
-        Err(_) => inflate_stream(&data[2..], false, expected_size, true),
+        Err(_) => inflate_stream(&data[2..], false, expected_size, InflateMode::Complete),
     }
 }

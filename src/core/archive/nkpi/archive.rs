@@ -3970,6 +3970,53 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gui")]
+    fn bounded_group_reads_allow_empty_entries_and_edits() {
+        let (raw, _) = info_fixture(&[]);
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.pvf");
+        fs::write(&input, raw).unwrap();
+        let mut source = Source::open(&input, EncodingChoice::Auto).unwrap();
+        let limit = 16 * 1024 * 1024;
+        let size = source.entry_size("root.skel").unwrap();
+        assert_eq!(size, 8);
+        assert_eq!(
+            source
+                .read_file_with_group_limit("root.skel")
+                .unwrap()
+                .len(),
+            size
+        );
+
+        let Source::Nkpi(pack) = &mut source else {
+            panic!("NKPI fixture")
+        };
+        let group = pack.groups[0];
+        pack.groups[0].1 = limit + 1;
+        assert!(source.read_file_with_group_limit("root.skel").is_err());
+        assert!(
+            source
+                .read_file_with_group_limit("dir/a.equ")
+                .unwrap()
+                .is_empty()
+        );
+
+        let Source::Nkpi(pack) = &mut source else {
+            unreachable!()
+        };
+        pack.groups[0] = (limit + 1, group.1);
+        assert!(source.read_file_with_group_limit("root.skel").is_err());
+        let Source::Nkpi(pack) = &mut source else {
+            unreachable!()
+        };
+        pack.apply_replacement(0, Some(b"edit"));
+        assert_eq!(
+            source.read_file_with_group_limit("root.skel").unwrap(),
+            b"edit"
+        );
+    }
+
+    #[test]
     fn verified_nkpi_rejects_changed_untouched_payload_in_edited_group() {
         let (raw, _) = info_fixture(&INFO_TEST_SCRIPT);
         let dir = tempfile::tempdir().unwrap();

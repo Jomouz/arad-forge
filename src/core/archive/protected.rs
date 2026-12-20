@@ -2791,6 +2791,58 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gui")]
+    fn bounded_protected_group_reads_reject_oversized_metadata_and_output() {
+        let key = [0x5Au8; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("test.pvf");
+        std::fs::write(&input, build_synthetic_protected_pvf(&key)).unwrap();
+        let pack = ProtectedArchive::open_with_keys(
+            &input,
+            key.to_vec(),
+            [0x11u8; 32],
+            "synthetic".into(),
+            EncodingChoice::Auto,
+        )
+        .unwrap();
+        let group = pack.groups[0];
+        let mut source = Source::Protected(pack);
+        let path = "equipment/test.equ";
+        let limit = 16 * 1024 * 1024;
+        let Source::Protected(pack) = &mut source else {
+            unreachable!()
+        };
+        pack.groups[0].1 = 1;
+        assert!(
+            pack.read_body(0)
+                .unwrap_err()
+                .contains("解压长度超过声明的分组大小")
+        );
+        pack.groups[0].1 = limit as u32 + 1;
+        assert!(source.read_file_with_group_limit(path).is_err());
+        let Source::Protected(pack) = &mut source else {
+            unreachable!()
+        };
+        pack.groups[0] = (limit as u32 + 1, group.1);
+        assert!(source.read_file_with_group_limit(path).is_err());
+        let Source::Protected(pack) = &mut source else {
+            unreachable!()
+        };
+        pack.apply_replacement(0, Some(b"edit"));
+        assert_eq!(source.read_file_with_group_limit(path).unwrap(), b"edit");
+        let Source::Protected(pack) = &mut source else {
+            unreachable!()
+        };
+        pack.records[1].data_size = 0;
+        assert!(
+            source
+                .read_file_with_group_limit("n_string.str")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn protected_archive_edit_intern_undo_redo_save_and_verify() {
         let seg_key = [0x5Au8; 32];
         let dir = tempfile::tempdir().unwrap();

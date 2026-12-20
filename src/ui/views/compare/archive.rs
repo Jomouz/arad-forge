@@ -136,52 +136,6 @@ fn shadowed(source: &Source, i: usize, path: &str) -> bool {
     }
 }
 
-fn read_payload(source: &Source, path: &str) -> Result<Vec<u8>, &'static str> {
-    match source {
-        Source::Nkpi(pack) => {
-            // Even a tiny unedited entry reads and inflates the entire solid group.
-            // Reuse the entry lookup for read_data rather than resolving the path twice.
-            let entry = pack.find(path).ok_or("条目不存在")?;
-            let group = entry.chunk_index;
-            if entry.data_size != 0
-                && let Some(&(end, size)) = pack.groups.get(group)
-            {
-                let start = if group == 0 {
-                    0
-                } else {
-                    pack.groups[group - 1].0
-                };
-                if (size > MAX_ENTRY || end.saturating_sub(start) > MAX_ENTRY)
-                    && !pack.is_modified(path)
-                {
-                    return Err("NKPI 压缩分组超过 16 MiB，未读取条目");
-                }
-            }
-            Ok(pack.read_data(entry))
-        }
-        Source::Protected(pack) => {
-            let rec = pack.find(path).ok_or("条目不存在")?;
-            let group = rec.group_index as usize;
-            if rec.data_size != 0
-                && let Some(&(end, size)) = pack.groups.get(group)
-            {
-                let start = if group == 0 {
-                    0
-                } else {
-                    pack.groups[group - 1].0
-                };
-                if (size as usize > MAX_ENTRY || (end.saturating_sub(start) as usize) > MAX_ENTRY)
-                    && !pack.is_modified(path)
-                {
-                    return Err("分段保护型 PVF 压缩分组超过 16 MiB，未读取条目");
-                }
-            }
-            Ok(pack.read_by_path(path))
-        }
-        _ => Ok(source.read_file(path)),
-    }
-}
-
 pub(super) fn scan(
     base: &Source,
     current: &RwLock<Source>,
@@ -224,12 +178,12 @@ pub(super) fn scan(
             Some(0) => return Ok(()),
             Some(len) if len > MAX_ENTRY => Kind::Unverified,
             Some(len) => {
-                let new = read_payload(&source, path);
+                let new = source.read_file_with_group_limit(path);
                 drop(source);
                 p.check()?;
                 if let Ok(new) = new
                     && new.len() == len
-                    && let Ok(old) = read_payload(base, path)
+                    && let Ok(old) = base.read_file_with_group_limit(path)
                     && old.len() == len
                 {
                     if new == old {
@@ -389,7 +343,7 @@ fn read(
     if path == "stringtable.bin" {
         return Err(BINARY.into());
     }
-    let bytes = read_payload(source, path)?;
+    let bytes = source.read_file_with_group_limit(path)?;
     if bytes.len() != len {
         return Err("条目读取不完整，无法对比".into());
     }

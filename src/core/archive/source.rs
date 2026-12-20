@@ -928,6 +928,47 @@ impl Source {
         }
     }
 
+    /// Bounds the compressed input and expanded output of a solid group.
+    /// Callers also need to bound the current entry size, including pending edits.
+    #[cfg(feature = "gui")]
+    pub(crate) fn read_file_with_group_limit(&self, path: &str) -> Result<Vec<u8>, &'static str> {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        match self {
+            Self::Nkpi(pack) => {
+                let entry = pack.find(path).ok_or("条目不存在")?;
+                let group = entry.chunk_index;
+                if entry.data_size != 0
+                    && let Some(&(end, expanded)) = pack.groups.get(group)
+                {
+                    let start = group.checked_sub(1).map_or(0, |i| pack.groups[i].0);
+                    if (expanded > LIMIT || end.saturating_sub(start) > LIMIT)
+                        && !pack.edits.contains_key(&entry.index)
+                    {
+                        return Err("NKPI 压缩分组超过 16 MiB，未读取条目");
+                    }
+                }
+                Ok(pack.read_data(entry))
+            }
+            Self::Protected(pack) => {
+                let row = pack.find_row(path).ok_or("条目不存在")?;
+                let record = pack.records.get(row).ok_or("条目不存在")?;
+                let group = record.group_index as usize;
+                if record.data_size != 0
+                    && let Some(&(end, expanded)) = pack.groups.get(group)
+                {
+                    let start = group.checked_sub(1).map_or(0, |i| pack.groups[i].0);
+                    if (expanded as usize > LIMIT || end.saturating_sub(start) as usize > LIMIT)
+                        && !pack.edits.contains_key(&row)
+                    {
+                        return Err("分段保护型 PVF 压缩分组超过 16 MiB，未读取条目");
+                    }
+                }
+                Ok(pack.read_record(row))
+            }
+            _ => Ok(self.read_file(path)),
+        }
+    }
+
     pub(crate) fn compact_paths(&self) -> Option<&super::compact_paths::CompactPathIndex> {
         match self {
             Self::Nkpi(a) => Some(a.path_index()),

@@ -487,7 +487,7 @@ impl CompareState {
                     }
                     if report.counts[Kind::Unverified as usize] > 0 {
                         ui.text(
-                            "未核验：同大小条目或 NKPI 分组超过 16 MiB、读取不完整，或字符串表待保存时生成。",
+                            "未核验：同大小条目或固实压缩分组超过 16 MiB、读取不完整，或字符串表待保存时生成。",
                         )
                         .text_sm()
                         .text_color(t.warning);
