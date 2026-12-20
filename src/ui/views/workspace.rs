@@ -383,8 +383,7 @@ impl AradForgeApp {
         let cached = self.document_groups.views.remove(path);
         let previous = self.session.selected_path.clone();
         let parked = switching_groups.then(|| std::mem::take(&mut self.document_groups.parked));
-        if let Some(path) = previous
-        {
+        if let Some(path) = previous {
             let snapshot = self.park_current_document(&path);
             if snapshot.editor.is_dirty() {
                 self.document_groups.drafts.insert(path.clone(), snapshot);
