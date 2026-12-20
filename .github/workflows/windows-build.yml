@@ -3,7 +3,7 @@ name: Windows Build
 on:
   workflow_dispatch:
   push:
-    branches: [main, pr/windows-gui-build]
+    branches: [main]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -52,14 +52,19 @@ jobs:
           }
           $exe = Join-Path $out 'arad-forge.exe'
           if (-not (Test-Path -LiteralPath $exe)) { throw 'Missing GUI executable' }
-          foreach ($name in @('accesskit','accesskit_consumer','accesskit_windows','accesskit_winit')) {
-            $dirs = @(Get-ChildItem (Join-Path $out 'third-party') -Directory | Where-Object { $_.Name -match ('^' + [regex]::Escape($name) + '-[0-9]') })
-            if ($dirs.Count -eq 0) { throw "Missing $name" }
-            foreach ($dir in $dirs) {
-              foreach ($file in @('LICENSE-MIT','LICENSE-APACHE','LICENSE.chromium','AUTHORS','ATTRIBUTION.txt')) {
-                $p = Join-Path $dir.FullName $file
-                if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -eq 0) { throw "Missing $p" }
-              }
+          foreach ($file in @('LICENSE-MIT','LICENSE-APACHE','LICENSE.chromium','AUTHORS','SOURCE.txt')) {
+            $p = Join-Path $out "third-party/accesskit/$file"
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -eq 0) { throw "Missing $p" }
+          }
+          foreach ($file in @('README.md','LICENSE','third-party/DEPENDENCIES.txt')) {
+            $p = Join-Path $out $file
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -eq 0) { throw "Missing $p" }
+          }
+          $cpui = @(Get-ChildItem (Join-Path $out 'third-party') -Directory | Where-Object Name -Match '^cpui-[0-9]')
+          if ($cpui.Count -eq 0) { throw 'Missing cpui' }
+          foreach ($dir in $cpui) {
+            foreach ($pattern in @('^LICENSE','^NOTICE')) {
+              if (-not (Get-ChildItem -LiteralPath $dir.FullName -Recurse -File | Where-Object Name -Match $pattern)) { throw "Missing cpui $pattern" }
             }
           }
           $p = Start-Process -FilePath $exe -PassThru
@@ -81,7 +86,7 @@ jobs:
   release:
     name: Publish GUI release
     needs: build
-    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || (github.repository == 'Jomouz/arad-forge' && github.ref == 'refs/heads/pr/windows-gui-build'))
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -94,16 +99,15 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('test-windows-{0}', github.run_id) }}
+          tag_name: ${{ github.ref_name }}
           target_commitish: ${{ github.sha }}
-          prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
           files: arad-forge-windows-x64.zip
           fail_on_unmatched_files: true
           generate_release_notes: true
       - name: Verify published release download
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('test-windows-{0}', github.run_id) }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           expected=$(sha256sum arad-forge-windows-x64.zip | cut -d ' ' -f 1)

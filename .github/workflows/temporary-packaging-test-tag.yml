@@ -1,0 +1,14 @@
+name: Temporary release validation tag
+on:
+  push:
+    branches: [pr/windows-gui-build]
+permissions:
+  contents: write
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create validation tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/v0.0.0-packaging-test-1 -f sha="$GITHUB_SHA"
