@@ -1,0 +1,471 @@
+{
+  "initialize": {
+    "protocolVersion": "2025-11-25",
+    "capabilities": {
+      "tools": {},
+      "resources": {},
+      "prompts": {}
+    },
+    "serverInfo": {
+      "name": "arad-forge",
+      "version": "<package-version>"
+    },
+    "instructions": "AradForge DNF/Arad PVF 与 NPK 工作台：反编译与事务修改二进制脚本（.skl/.equ/.stk/.mob/.lst/.nut）、检索四层标签与外文译名、渲染 IMG/ANI。操作 PVF/NPK 优先用本组工具；首次先调 pvf_workspace_status。"
+  },
+  "tools/list": {
+    "tools": [
+      {
+        "name": "pvf_workspace_status",
+        "title": "Inspect PVF workspace & history",
+        "description": "查封包能力、光标和历史差异。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "include_history": {
+              "type": "boolean"
+            },
+            "include_diff": {
+              "type": "boolean"
+            },
+            "step_no": {
+              "type": "integer"
+            }
+          }
+        },
+        "annotations": {
+          "readOnlyHint": true
+        }
+      },
+      {
+        "name": "pvf_reference",
+        "title": "Search PVF reference & tags",
+        "description": "查 overview、formats、syntax、lst 等规范或 [tag] 释义和示例。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "主题/[tag]/关键字"
+            }
+          },
+          "required": [
+            "query"
+          ]
+        },
+        "annotations": {
+          "readOnlyHint": true
+        }
+      },
+      {
+        "name": "pvf_search",
+        "title": "Search or list PVF entries",
+        "description": "传 keyword 检索；省略则按 prefix/ext 分页列文件。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "keyword": {
+              "type": "string",
+              "description": "搜索词（省则列文件）"
+            },
+            "kind": {
+              "type": "string",
+              "description": "name|string|number|path",
+              "default": "name"
+            },
+            "prefix": {
+              "type": "string"
+            },
+            "ext": {
+              "type": "string"
+            },
+            "only_foreign_or_unnoted": {
+              "type": "boolean",
+              "description": "仅筛外文名"
+            },
+            "offset": {
+              "type": "integer"
+            },
+            "limit": {
+              "type": "integer",
+              "default": 50
+            },
+            "start_match": {
+              "type": "boolean"
+            },
+            "use_like": {
+              "type": "boolean",
+              "description": "*/?"
+            }
+          }
+        },
+        "annotations": {
+          "readOnlyHint": true
+        }
+      },
+      {
+        "name": "pvf_read_file",
+        "title": "Read & decompile PVF files",
+        "description": "读 1~15 文件；sections 截取标签段。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "单路径（省读当前）"
+            },
+            "paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "<=15"
+            },
+            "sections": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "start_line": {
+              "type": "integer",
+              "default": 1
+            },
+            "max_lines": {
+              "type": "integer",
+              "default": 400
+            },
+            "decompile_mode": {
+              "type": "string",
+              "description": "structured|compatible|nkpi_tokens",
+              "default": "structured"
+            },
+            "raw_links": {
+              "type": "boolean",
+              "description": "保留<id::key>",
+              "default": true
+            },
+            "open_in_editor": {
+              "type": "boolean"
+            }
+          }
+        },
+        "annotations": {
+          "readOnlyHint": true
+        }
+      },
+      {
+        "name": "pvf_resolve_reference",
+        "title": "Resolve paths, links & .lst IDs",
+        "description": "解析相对路径、<id::key> 和 PVF .lst 编号。非经典封包按编号反查须指定分类或 .lst 路径。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "ref_path": {
+              "type": "string"
+            },
+            "from_path": {
+              "type": "string"
+            },
+            "str_key": {
+              "type": "string",
+              "description": "键名或<id::key>"
+            },
+            "str_id": {
+              "type": "integer",
+              "description": "str 组号"
+            },
+            "target_path": {
+              "type": "string",
+              "description": "正向查 ID"
+            },
+            "lst_code": {
+              "type": "integer",
+              "description": "反向查路径"
+            },
+            "category": {
+              "type": "string",
+              "description": "分类或 .lst"
+            },
+            "suggest_free_lst_code_for": {
+              "type": "string",
+              "description": "推荐空闲号分类/.lst"
+            },
+            "min_code": {
+              "type": "integer"
+            }
+          }
+        },
+        "annotations": {
+          "readOnlyHint": true
+        }
+      },
+      {
+        "name": "pvf_query_bookmarks",
+        "title": "Query & audit tag bookmarks",
+        "description": "查/审计四层书签（user>korean>library>prase），audit_filter 附样本。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "keyword": {
+              "type": "string",
+              "description": "中/韩/英反查"
+            },
+            "audit_filter": {
+              "type": "string",
+              "description": "needs_proofread|korean_only|missing|custom"
+            },
+            "after_tag": {
+              "type": "string",
+              "description": "审计游标：传上一页 next_after_tag；校订后继续翻页不会跳项，筛选条件须保持一致"
+            },
+            "include_samples": {
+              "type": "boolean"
+            },
+            "file_path": {
+              "type": "string"
+            },
+            "file_type": {
+              "type": "string"
+            },
+            "include_notes": {
+              "type": "boolean"
+            },
+            "offset": {
+              "type": "integer"
+            },
+            "limit": {
+              "type": "integer",
+              "default": 50
+            }
+          }
+        },
+        "annotations": {
+          "readOnlyHint": true
+        }
+      },
+      {
+        "name": "pvf_inspect_media",
+        "title": "Inspect NPK/IMG/ANI media",
+        "description": "搜贴图、查 IMG/ANI 帧。render_png 附图须指定 img_path 或 ani_path 之一。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "search": {
+              "type": "string"
+            },
+            "img_path": {
+              "type": "string"
+            },
+            "ani_path": {
+              "type": "string"
+            },
+            "frame_index": {
+              "type": "integer",
+              "default": 0
+            },
+            "strict_frame": {
+              "type": "boolean",
+              "description": "越界报错，默认回退末帧"
+            },
+            "render_png": {
+              "type": "boolean"
+            },
+            "limit": {
+              "type": "integer",
+              "default": 40
+            }
+          }
+        },
+        "annotations": {
+          "readOnlyHint": true
+        }
+      },
+      {
+        "name": "pvf_edit_file",
+        "title": "Edit, create/clone, or delete files",
+        "description": "原子编辑。增删、克隆能力见工作区状态。早期包编辑无损文本，NKPI 和分段保护包可用 nkpi_tokens 编辑脚本。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "description": "edit|create|delete",
+              "default": "edit"
+            },
+            "path": {
+              "type": "string",
+              "description": "目标路径"
+            },
+            "clone_from": {
+              "type": "string",
+              "description": "克隆模板"
+            },
+            "edits": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "old_text": {
+                    "type": "string",
+                    "description": "原片段(保Tab)"
+                  },
+                  "new_text": {
+                    "type": "string"
+                  },
+                  "replace_all": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "old_text",
+                  "new_text"
+                ]
+              }
+            },
+            "content": {
+              "type": "string",
+              "description": "全文（与 edits 二选一）"
+            },
+            "batch": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "clone_from": {
+                    "type": "string"
+                  },
+                  "edits": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "old_text": {
+                          "type": "string",
+                          "description": "原片段(保Tab)"
+                        },
+                        "new_text": {
+                          "type": "string"
+                        },
+                        "replace_all": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "old_text",
+                        "new_text"
+                      ]
+                    }
+                  },
+                  "content": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ]
+              }
+            },
+            "reason": {
+              "type": "string",
+              "description": "中文说明（非 dry_run 必填）"
+            },
+            "dry_run": {
+              "type": "boolean"
+            },
+            "raw_links": {
+              "type": "boolean",
+              "description": "保留<id::key>",
+              "default": true
+            },
+            "open_in_editor": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        }
+      },
+      {
+        "name": "pvf_upsert_bookmark",
+        "title": "Update bookmarks & notes",
+        "description": "原子批量更新标签/file_note/dir_note/pin，只读包可用且可撤回。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "operations": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "description": "tag|file_note|dir_note|pin",
+                    "default": "tag"
+                  },
+                  "action": {
+                    "type": "string",
+                    "description": "upsert|delete|reset|pin|unpin",
+                    "default": "upsert"
+                  },
+                  "tag": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "scope": {
+                    "type": "string",
+                    "description": "*|current",
+                    "default": "*"
+                  },
+                  "file_type": {
+                    "type": "string"
+                  },
+                  "comment": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "operations"
+          ]
+        }
+      },
+      {
+        "name": "pvf_rollback_history",
+        "title": "Rollback session history",
+        "description": "无损回退脚本、增删文件与书签历史。",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "description": "last_ai_batch|last_transaction|last_step|to_step",
+              "default": "last_ai_batch"
+            },
+            "target_step": {
+              "type": "integer",
+              "description": "目标步号(0=全部)"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

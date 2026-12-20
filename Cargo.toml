@@ -1,0 +1,105 @@
+[package]
+license = "GPL-3.0-only"
+name = "arad-forge"
+version = "0.1.5"
+edition = "2024"
+description = "Desktop workbench and automation tools for DNF PVF and NPK archives"
+
+[features]
+default = ["gui"]
+gui = ["dep:cpui", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+aes = "0.8"
+cpui = { version = "0.4", optional = true }
+crc32fast = "1.5.6"
+encoding_rs = "0.8.44"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+hashbrown = { version = "0.17", default-features = false }
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
+lz4_flex = "0.14"
+memchr = "2"
+memmap2 = "0.9"
+mimalloc = "0.1"
+rayon = "1.12.0"
+regex-lite = "0.1"
+rustc-hash = "2"
+lewton = "0.10"
+quick-xml = "0.42"
+tempfile = "3"
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+embed-resource = "3.0"
+
+[[example]]
+name = "native_startup"
+required-features = ["gui"]
+
+[[example]]
+name = "npk_bench"
+required-features = ["gui"]
+
+[[example]]
+name = "sound_click_probe"
+required-features = ["gui"]
+
+[profile.dev.package.aes]
+opt-level = 2
+
+[profile.dev.package.cipher]
+opt-level = 2
+
+[profile.dev.package.memchr]
+opt-level = 2
+
+[profile.dev.package.rustc-hash]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.encoding_rs]
+opt-level = 2
+
+[profile.dev.package.lewton]
+opt-level = 2
+
+[profile.dev.package.hashbrown]
+opt-level = 2
+
+[profile.dev.package.lz4_flex]
+opt-level = 2
+
+[profile.dev.package.regex-lite]
+opt-level = 2
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+strip = "none"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+redundant_clone = "warn"

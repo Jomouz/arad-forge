@@ -1,0 +1,6 @@
+*.rs text eol=lf
+build.rs text eol=lf
+# Preserve the fourth field when it is empty, and preserve whitespace in comments.
+assets/tag_comments.tsv text eol=lf whitespace=-blank-at-eol
+# Preserve whitespace included in the bundled legacy rules.
+assets/PraseInfo.xml text eol=lf whitespace=-blank-at-eol

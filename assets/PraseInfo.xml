@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root>
+  <Section File="*.map" SectionName="[animation]" Description="地图相关动画文件" GroupLength="5" />
+  <Section File="*.map" SectionName="[passive object]" Description="地图相关被动对象" GroupLength="4"/>
+  <Section File="*.map" SectionName="[monster]" Description="怪物" GroupLength="10"/>
+  <Section File="*.map" SectionName="[monster condition]" Description="地图怪物生成条件" GroupLength="10"/>
+  <Section File="*.map" SectionName="[NPC]" Description="NPC" GroupLength="5"/>
+  <Section File="*.map" SectionName="[ai character]" Description="APC" GroupLength="8"/>
+  <Section File="*.map" SectionName="[event monster position]" Description="事件怪物位置" GroupLength="3"/>
+  
+  <Section File="*.wdm" SectionName="[hell freepass item]" Description="免邀请函门票" GroupLength="2"/>
+  <Section File="*.wdm" SectionName="[dungeon]" Description="地下城" GroupLength="2"/>
+  
+  <Section File="*.mob" SectionName="[ability category]" Description="能力类别" GroupLength="3"/>
+  <Section File="*.mob" SectionName="[speech on situation]" Description="条件发言" GroupLength="3"/>
+  <Section File="*.mob" SectionName="[attack kind]" Description="攻击类型" GroupLength="12"/>
+  
+  <Section File="*.equ" SectionName="[skill data up]" Description="技能提升数据" GroupLength="7"/>  
+  
+  <Section File="*.stk" SectionName="[package data]" Description="礼包内容（物品编号与数量）" GroupLength="2"/>
+  
+  <Section File="etc/itemdropinfo_common.etc" SectionName="[gold drop ref table]" Description="金币" GroupLength="3"/>
+
+  <!-- 商城文件 -->
+  <Section File="etc/newcashshop.etc" SectionName="[avatar]" Description="时装" GroupLength="12"/>  
+  <Section File="etc/newcashshop.etc" SectionName="[coin]" Description="复活币商品" GroupLength="9"/>
+  <Section File="etc/newcashshop.etc" SectionName="[item]" Description="商城道具" GroupLength="9"/>
+  <Section File="etc/newcashshop.etc" SectionName="[premium]" Description="时效道具／契约道具" GroupLength="9"/>
+  <Section File="etc/newcashshop.etc" SectionName="[creature]" Description="宠物商品" GroupLength="9"/>
+  <Section File="etc/newcashshop.etc" SectionName="[package]" Description="商城礼包" GroupLength="10"/>
+  <Section File="etc/newcashshop.etc" SectionName="[mileage item]" Description="里程积分商品" GroupLength="9"/>
+  <Section File="etc/newcashshop.etc" SectionName="[npc info]" Description="NPC 信息" GroupLength="2"/>
+  <Section File="etc/newcashshop.etc" SectionName="[avatar coin]" Description="商城时装相关代币商品" GroupLength="9"/>
+  <Section File="etc/newcashshop.etc" SectionName="[category event tag]" Description="商品分类活动标签" GroupLength="1"/>
+  <Section File="etc/newcashshop.etc" SectionName="[not stackable buy]" Description="不可叠加购买的商城商品" GroupLength="1"/>
+  <Section File="etc/newcashshop.etc" SectionName="[max gift count]" Description="赠礼次数上限" GroupLength="1"/>
+  <Section File="etc/newcashshop.etc" SectionName="[gift only]" Description="仅供赠送的商城商品" GroupLength="1"/>
+  <Section File="etc/newcashshop.etc" SectionName="[cerapoint disallowance]" Description="禁止用代币券购买的商城商品" GroupLength="1"/>
+  <Section File="etc/newcashshop.etc" SectionName="[gift disallowance]" Description="禁止赠送的商城商品" GroupLength="1"/>
+  <Section File="etc/newcashshop.etc" SectionName="[cart disallowance]" Description="禁止加入购物车的商城商品" GroupLength="1"/>
+  
+</root>
