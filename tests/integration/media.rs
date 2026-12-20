@@ -577,6 +577,67 @@ fn compiled_ani_opens_as_an_editable_document_with_preview_and_outline() {
 }
 
 #[test]
+fn compiled_ani_single_file_transfer_keeps_binary_when_saved_and_reopened() {
+    use arad_forge::core::text::EncodingChoice;
+    use arad_forge::service::WorkspaceSession;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("motion.ani");
+    let output = dir.path().join("edited.pvf");
+    let path = "animation/motion.ani";
+    let legacy_path = "animation/plain.ani";
+    let mut raw = vec![1, 0, 1, 0, 5, 0, 0, 0];
+    raw.extend(b"a.img");
+    raw.extend([0; 18]);
+    let legacy = b"[LOOP] 0\r\n[FRAME MAX] 0\r\n";
+    let mut pack = crate::fixtures::build_test_pack();
+    pack.upsert_file_by_path(path, &raw);
+    pack.upsert_file_by_path(legacy_path, legacy);
+    let mut session = WorkspaceSession::new_ephemeral();
+    session.load_source_sync(Source::Classic(pack));
+    let doc = session.select_file(path).unwrap();
+    session.export_selected(&file).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), doc.text);
+    let (_, unchanged_doc) = session.import_raw_bytes(&file).unwrap();
+    assert_eq!(unchanged_doc.unwrap().text, doc.text);
+    assert_eq!(session.history.cursor, 0);
+
+    std::fs::write(&file, doc.text.replace("[FRAME MAX] 1", "[FRAME MAX] 2")).unwrap();
+    assert!(session.import_raw_bytes(&file).is_err());
+    assert_eq!(session.selected_raw, raw);
+    assert_eq!(session.history.cursor, 0);
+
+    let changed = doc.text.replace("a.img", "new.img");
+    let utf16: Vec<_> = [0xff, 0xfe]
+        .into_iter()
+        .chain(
+            changed
+                .replace('\n', "\r\n")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        )
+        .collect();
+    std::fs::write(&file, utf16).unwrap();
+    session.import_raw_bytes(&file).unwrap();
+    assert_eq!(decode_binary_ani(&session.selected_raw).unwrap(), changed);
+    assert_eq!(session.history.cursor, 1);
+    session.save_verified_copy(&output).unwrap();
+    let reopened = Source::open(&output, EncodingChoice::Auto).unwrap();
+    assert_eq!(reopened.read_file(path), session.selected_raw);
+    assert_eq!(reopened.read_file(legacy_path), legacy);
+    session.checkout_history(0).unwrap();
+    assert_eq!(session.selected_raw, raw);
+
+    session.select_file(legacy_path).unwrap();
+    let legacy_export = dir.path().join("plain.ani");
+    session.export_selected(&legacy_export).unwrap();
+    assert_eq!(std::fs::read(&legacy_export).unwrap(), legacy);
+    std::fs::write(&legacy_export, b"[LOOP] 1\r\n[FRAME MAX] 0\r\n").unwrap();
+    session.import_raw_bytes(&legacy_export).unwrap();
+    assert_eq!(session.selected_raw, b"[LOOP] 1\r\n[FRAME MAX] 0\r\n");
+}
+
+#[test]
 fn compiled_ani_distinguishes_empty_headers_and_extended_effects() {
     let header = [0, 0, 0, 0, 1, 0, 1, 0, 0];
     assert_eq!(

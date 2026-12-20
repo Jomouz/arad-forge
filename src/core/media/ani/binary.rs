@@ -9,6 +9,27 @@ mod editor;
 pub(crate) use editor::binary_ani_matches_number;
 pub use editor::{decode_binary_ani, encode_binary_ani};
 
+/// Read a compiled ANI replacement as editable text, or return None for valid binary.
+pub(crate) fn read_ani_import(incoming: &[u8]) -> Result<Option<Cow<'_, str>>, String> {
+    if BinaryAni::parse(incoming).is_some() {
+        return Ok(None);
+    }
+    let (encoding, bytes) = match incoming {
+        [0xff, 0xfe, rest @ ..] => (encoding_rs::UTF_16LE, rest),
+        [0xfe, 0xff, rest @ ..] => (encoding_rs::UTF_16BE, rest),
+        [0xef, 0xbb, 0xbf, rest @ ..] => (encoding_rs::UTF_8, rest),
+        _ if std::str::from_utf8(incoming).is_ok() => (encoding_rs::UTF_8, incoming),
+        _ => (encoding_rs::EUC_KR, incoming),
+    };
+    let text = encoding
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .ok_or("无法无损读取导入的 ANI 文本")?;
+    if !text.trim_start().starts_with('[') || text.contains('\0') {
+        return Err("导入文件不是有效的 ANI 文本或二进制 ANI".into());
+    }
+    Ok(Some(text))
+}
+
 const MAX_PATHS: usize = 64;
 const MAX_PATH_BYTES: usize = 1024;
 const NO_PATH: u16 = u16::MAX;

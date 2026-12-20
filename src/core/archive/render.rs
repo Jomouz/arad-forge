@@ -223,7 +223,7 @@ impl Source {
                             Rendered::Script { text, notes }
                         }
                     }
-                } else if is_compiled_ani_candidate(path_lower, data) {
+                } else if self.is_compiled_ani_entry(path_lower, data) {
                     decode_binary_ani(data).map_or(Rendered::Hex, |text| Rendered::Text {
                         text,
                         lossless: true,
@@ -307,10 +307,14 @@ impl Source {
             out.resize(out.len() + 2 * suffix, 0);
             return Ok(out);
         }
-        if matches!(self, Self::Classic(_)) && is_compiled_ani_candidate(path, original) {
+        if self.is_compiled_ani_entry(path, original) {
             return encode_binary_ani(original, text);
         }
         crate::core::text::mixed::encode_text_file(path, text, self.text_codec(), original)
+    }
+
+    pub(crate) fn is_compiled_ani_entry(&self, path: &str, data: &[u8]) -> bool {
+        matches!(self, Self::Classic(_)) && is_compiled_ani_candidate(path, data)
     }
 
     /// Reads and renders `path_lower` for display.

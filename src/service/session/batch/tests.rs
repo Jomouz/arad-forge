@@ -322,6 +322,67 @@ fn import_never_redirects_paths_or_overwrites_lossy_text_as_binary() {
 }
 
 #[test]
+fn compiled_ani_batch_transfer_previews_text_and_keeps_binary() {
+    use crate::core::media::ani::decode_binary_ani;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = "animation/one.ani";
+    let other = "animation/two.ani";
+    let mut raw = vec![1, 0, 1, 0, 5, 0, 0, 0];
+    raw.extend(b"a.img");
+    raw.extend([0; 18]);
+    let mut session = WorkspaceSession::new_ephemeral();
+    session.load_source_sync(source(&[(path, &raw), (other, &raw)]));
+    let src = session.source_clone().unwrap();
+    let transfer = Transfer {
+        dest: dir.path().to_path_buf(),
+        folder: Some("animation".into()),
+        paths: vec![path.into(), other.into()],
+    };
+    let stop = Cancellation::default();
+    transfer.export(&src, &stop).unwrap();
+    let first_file = dir.path().join("one.ani");
+    let second_file = dir.path().join("two.ani");
+    let text = std::fs::read_to_string(&first_file).unwrap();
+    assert_eq!(decode_binary_ani(&raw).unwrap(), text);
+    let edited = text.replace("a.img", "b.img");
+    std::fs::write(
+        &first_file,
+        format!("\u{feff}{}", edited.replace('\n', "\r\n")),
+    )
+    .unwrap();
+    let rev = session.history.revision();
+    std::fs::write(&second_file, text.replace("[RGBA] 255", "[RGBA] 256")).unwrap();
+    let failed = transfer.import(&src, rev, &stop).unwrap();
+    assert_eq!(failed.failed, 1);
+    assert!(failed.batch.is_none());
+    assert_eq!(src.read().unwrap().read_file(path), raw);
+
+    // Unchanged exports are skipped even if a text editor changes line endings.
+    std::fs::write(&second_file, text.replace('\n', "\r\n")).unwrap();
+    let preview = transfer.import(&src, rev, &stop).unwrap();
+    assert_eq!((preview.rows.len(), preview.skipped), (1, 1));
+    assert_eq!(preview.diffs[path].before, text);
+    session
+        .commit_batch(preview.batch.unwrap(), "import", HistoryActor::User)
+        .unwrap();
+    assert_eq!(
+        decode_binary_ani(&src.read().unwrap().read_file(path)).unwrap(),
+        edited
+    );
+
+    // Replacing an existing entry with a valid binary file still works.
+    std::fs::write(&first_file, &raw).unwrap();
+    let preview = transfer
+        .import(&src, session.history.revision(), &stop)
+        .unwrap();
+    session
+        .commit_batch(preview.batch.unwrap(), "import", HistoryActor::User)
+        .unwrap();
+    assert_eq!(src.read().unwrap().read_file(path), raw);
+}
+
+#[test]
 fn folder_roundtrip_is_atomic_undoable_and_rejects_stale_plans() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = WorkspaceSession::new_ephemeral();

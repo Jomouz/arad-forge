@@ -12,7 +12,10 @@ use super::super::validate_archive_entry_path;
 use super::{
     Cancellation, Changes, Content, MAX_EDITOR_BYTES, Plan, Rendered, Source, editable, read_entry,
 };
-use crate::core::{archive::render::is_text_like_ext, catalog::dict::is_plain_script_ext};
+use crate::core::{
+    archive::render::is_text_like_ext, catalog::dict::is_plain_script_ext,
+    media::ani::read_ani_import,
+};
 
 pub(crate) struct Transfer {
     pub folder: Option<String>,
@@ -95,7 +98,30 @@ fn push_existing_import(
     bytes: Vec<u8>,
 ) -> Result<(), String> {
     let entry = read_entry(source, path)?;
-    let content = if let Some(before) = editable(&entry) {
+    let before = editable(&entry);
+    let content = if source.is_compiled_ani_entry(path, &entry.raw) {
+        if bytes == entry.raw {
+            return Ok(());
+        }
+        match read_ani_import(&bytes).map_err(|e| format!("{path}：{e}"))? {
+            None => Content::Raw(bytes),
+            Some(text) => {
+                let before = before.ok_or_else(|| format!("{path} 无法无损编辑二进制 ANI"))?;
+                if text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .eq(before.lines().filter(|line| !line.is_empty()))
+                {
+                    return Ok(());
+                }
+                Content::Text {
+                    before: before.to_owned(),
+                    after: text.into_owned(),
+                }
+            }
+        }
+    } else if let Some(before) = before {
         if bytes == before.as_bytes() {
             return Ok(());
         }

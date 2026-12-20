@@ -9,8 +9,10 @@ use crate::core::archive::nkpi::decompiler::{
     NkpiMutablePool, compile_compatible_nkpi_with_pool, compile_tokens_with_intern,
     split_token_stream,
 };
+use crate::core::archive::render::COMPILED_ANI_NOTE;
 use crate::core::archive::{DecompileMode, Rendered, Source};
 use crate::core::catalog::AnnotationProfile;
+use crate::core::media::ani::{encode_binary_ani, read_ani_import};
 use crate::core::script::buffer::TextBuffer;
 #[cfg(feature = "gui")]
 use crate::core::script::sound::SoundReference;
@@ -1199,7 +1201,6 @@ impl WorkspaceSession {
             self.logs.push(format!("[错误] 读取导入文件失败: {e}"));
             format!("导入失败: {e}")
         })?;
-        let len = bytes.len();
         let mut guard = src_arc.write().unwrap_or_else(|e| e.into_inner());
         if inner.eq_ignore_ascii_case("stringtable.bin") && matches!(&*guard, Source::Classic(_)) {
             return Err("stringtable.bin 由脚本编译器维护，请修改引用它的脚本".into());
@@ -1208,6 +1209,23 @@ impl WorkspaceSession {
         if before_bytes != self.selected_raw {
             return Err("条目已修改，请重新载入后再导入".into());
         }
+        let bytes = if guard.is_compiled_ani_entry(&inner, &before_bytes) {
+            let imported = if bytes == before_bytes {
+                bytes
+            } else if let Some(text) = read_ani_import(&bytes)? {
+                encode_binary_ani(&before_bytes, &text)?
+            } else {
+                bytes
+            };
+            if imported == before_bytes {
+                drop(guard);
+                return Ok(("文件内容未变更".into(), self.refresh_selected_file()));
+            }
+            imported
+        } else {
+            bytes
+        };
+        let len = bytes.len();
         let payload = classic_payload(&guard, &inner);
         let affects_linked_names = guard.affects_script_names(&inner);
         guard.replace_entry(&inner, &bytes)?;
@@ -1229,16 +1247,24 @@ impl WorkspaceSession {
     }
 
     pub fn export_selected(&mut self, dest: &Path) -> Result<String, String> {
+        use std::borrow::Cow;
+
         let source = self.source_path();
-        let res = match &self.rendered {
+        let text = match &self.rendered {
             Some(Rendered::Script { text, .. }) => {
-                let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
-                crate::core::archive::write_entry_copy(source.as_deref(), dest, crlf.as_bytes())
+                Some(Cow::Owned(text.replace("\r\n", "\n").replace('\n', "\r\n")))
             }
-            _ => {
-                crate::core::archive::write_entry_copy(source.as_deref(), dest, &self.selected_raw)
+            Some(Rendered::Text { text, note, .. })
+                if note.as_deref() == Some(COMPILED_ANI_NOTE) =>
+            {
+                Some(Cow::Borrowed(text.as_str()))
             }
+            _ => None,
         };
+        let bytes = text
+            .as_deref()
+            .map_or(self.selected_raw.as_slice(), str::as_bytes);
+        let res = crate::core::archive::write_entry_copy(source.as_deref(), dest, bytes);
         match res {
             Ok(()) => {
                 self.logs.push(format!("[导出] {}", dest.display()));
