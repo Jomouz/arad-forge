@@ -126,6 +126,57 @@ fn workspace(source: Source) -> AradForgeApp {
     app
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn archive_tree_starts_a_lazy_file_drag_without_switching_documents() {
+    let mut app = workspace(Source::Classic(build_test_pack()));
+    app.show_left = true;
+    app.session.expand_ancestors("etc/empty.etc");
+    app.select_file("skill/swordman/ghostslash.skl");
+    let mut view = View::new(&mut app, Window::MAIN);
+    for _ in 0..4 {
+        view.frame(&mut app);
+    }
+    view.press(&mut app, "empty.etc");
+    let (x, y) = view.center("empty.etc");
+    view.ctx.input.pointer = Some((x + 24.0, y));
+    let payload = view.frame(&mut app).drag_out.expect("native file drag");
+    assert_eq!(payload.label(), "1 file");
+    assert!(payload.as_files().is_empty());
+    assert_eq!(payload.as_text(), None);
+    view.ctx.input.drag_ended = Some(cpui::DragEnd::Cancelled);
+    view.release(&mut app);
+    assert_eq!(
+        app.session.selected_path.as_deref(),
+        Some("skill/swordman/ghostslash.skl")
+    );
+    view.click(&mut app, "empty.etc");
+    assert_eq!(app.session.selected_path.as_deref(), Some("etc/empty.etc"));
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn archive_replacement_cancels_a_press_on_the_old_file_row() {
+    let mut app = workspace(Source::Classic(build_test_pack()));
+    let path = "etc/empty.etc";
+    app.show_left = true;
+    app.session.expand_ancestors(path);
+    let mut view = View::new(&mut app, Window::MAIN);
+    view.frame(&mut app);
+    view.press(&mut app, "empty.etc");
+
+    app.load_source_sync(Source::Classic(build_test_pack()));
+    app.session.expand_ancestors(path);
+    view.frame(&mut app);
+    let (x, y) = view.center("empty.etc");
+    view.ctx.input.pointer = Some((x + 24.0, y));
+    assert!(view.frame(&mut app).drag_out.is_none());
+    view.release(&mut app);
+    assert_eq!(app.session.selected_path, None);
+    view.click(&mut app, "empty.etc");
+    assert_eq!(app.session.selected_path.as_deref(), Some(path));
+}
+
 fn selected_png(app: &AradForgeApp) -> Vec<u8> {
     let img = app
         .session

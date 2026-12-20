@@ -31,7 +31,7 @@ pub(crate) struct DirImport {
     pub files: Vec<PathBuf>,
 }
 
-fn validate(relative: &str) -> Result<(), String> {
+pub(crate) fn validate_export_path(relative: &str) -> Result<(), String> {
     for part in relative.split('/') {
         let base = part
             .split('.')
@@ -257,7 +257,7 @@ impl Transfer {
                 .and_then(|p| p.strip_prefix('/'))
                 .ok_or("文件不属于所选目录")?
         };
-        validate(rel)?;
+        validate_export_path(rel)?;
         let mut dest = self.dest.clone();
         let file_name = if let Some((dirs, name)) = rel.rsplit_once('/') {
             for part in dirs.split('/') {
@@ -343,8 +343,8 @@ mod tests {
             "b/LPT2.bin",
             "dir./x",
         ] {
-            assert!(validate(path).is_err(), "{path}");
+            assert!(validate_export_path(path).is_err(), "{path}");
         }
-        assert!(validate("items/测试.equ").is_ok());
+        assert!(validate_export_path("items/测试.equ").is_ok());
     }
 }

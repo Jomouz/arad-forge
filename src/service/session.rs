@@ -114,6 +114,8 @@ pub(crate) struct ReplayTransaction {
 pub struct WorkspaceSession {
     pub(crate) host: WorkspaceHost,
     pub source: Option<Arc<RwLock<Source>>>,
+    #[cfg(feature = "gui")]
+    pub(crate) source_revision: u64,
     pub tree: Option<TreeIndex>,
     pub open_profile: Option<OpenProfile>,
     pub source_info_cache: Vec<(String, String)>,
@@ -237,6 +239,8 @@ impl WorkspaceSession {
         Self {
             host: WorkspaceHost::Gui,
             source: None,
+            #[cfg(feature = "gui")]
+            source_revision: 0,
             tree: None,
             open_profile: None,
             source_info_cache: Vec::new(),
@@ -520,6 +524,10 @@ impl WorkspaceSession {
             format!("自动 {encoding}")
         };
         self.source = Some(Arc::new(RwLock::new(source)));
+        #[cfg(feature = "gui")]
+        {
+            self.source_revision = self.source_revision.wrapping_add(1);
+        }
     }
 
     #[cfg(test)]

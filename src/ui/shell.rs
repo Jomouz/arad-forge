@@ -239,6 +239,8 @@ pub struct AradForgeApp {
     pub dirty: bool,
 
     pub(crate) dialogs: QuickDialogState,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) archive_drags: super::views::archive_drag::ArchiveDrags,
     pub(crate) lst_audit: LstAuditCache,
     pub(crate) media: MediaUiState,
     pub(crate) game_data: GameDataUi,
@@ -356,6 +358,8 @@ impl AradForgeApp {
             path_input: String::new(),
             dirty: false,
             dialogs: QuickDialogState::default(),
+            #[cfg(any(windows, target_os = "macos"))]
+            archive_drags: Default::default(),
             lst_audit: LstAuditCache::default(),
             game_data: Default::default(),
             compare: Default::default(),
@@ -542,6 +546,10 @@ impl AradForgeApp {
         self.process_mcp_requests();
         for msg in std::mem::take(&mut self.ai.pending_toasts) {
             ui.toast(msg);
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(error) = self.archive_drags.take_error() {
+            ui.toast(format!("拖出文件失败：{error}"));
         }
 
         for event in self.jobs.poll() {

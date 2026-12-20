@@ -109,6 +109,26 @@ fn offscreen_archive_search_opens_find_and_closing_clears_matches() {
     );
     assert!(tooltip.x0 > 0.0 && tooltip.x1 < 820.0);
     assert!(tooltip.y0 > 0.0 && tooltip.y1 < 620.0);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let selected = app.session.selected_path.clone();
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        let (x, y) = ctx.input.pointer.unwrap();
+        ctx.input.pointer = Some((x + 24.0, y));
+        let drag = ctx
+            .frame(&mut target, &mut app)
+            .drag_out
+            .expect("search result starts a native file drag");
+        assert_eq!(drag.label(), "1 file");
+        assert!(drag.as_files().is_empty());
+        ctx.input.drag_ended = Some(cpui::DragEnd::Cancelled);
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.session.selected_path, selected);
+    }
     click(&mut ctx, &mut target, &mut app, "search.etc");
     assert!(app.editor.find.open);
     assert_eq!(app.editor.find.query, "marker.a");

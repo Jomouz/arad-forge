@@ -14,6 +14,8 @@ pub(crate) use rule::{
     AddPolicy, ConditionKind, ExtFilterMode, InsertPos, MathOp, Operation, QuestBatchOp,
     RoundingMode, Rule, RuleCondition, SetMode,
 };
+#[cfg(all(feature = "gui", any(windows, target_os = "macos")))]
+pub(crate) use transfer::validate_export_path;
 pub(crate) use transfer::{DirImport, Transfer};
 
 use std::borrow::Cow;

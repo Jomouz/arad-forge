@@ -484,6 +484,9 @@ impl AradForgeApp {
             // Revealing a file can expand the tree and load row icons. Jump
             // directly rather than painting intermediate rows during a glide.
             let indent_step = ((width / scale - 160.0) / 20.0).clamp(4.0, 14.0);
+            let archive = self.session.source_revision;
+            #[cfg(any(windows, target_os = "macos"))]
+            let drag_waker = ui.waker();
             let tree = ui
                 .list(row_count)
                 .row_height(t.row_height)
@@ -634,7 +637,7 @@ impl AradForgeApp {
                     }
                 };
                 // Avoid activating a replacement row when a branch shifts indices during a click.
-                ui.key((is_dir, &row.full_path), |ui| {
+                ui.key((archive, is_dir, &row.full_path), |ui| {
                     let st = super::menu_target(ui, st, is_sel);
                     let (_, resp) = ui
                         .container(st)
@@ -646,6 +649,16 @@ impl AradForgeApp {
                             }
                         })
                         .children_with_response(render_content);
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if !is_dir {
+                        self.archive_drags.entry(
+                            ui,
+                            &resp,
+                            self.session.source.as_ref(),
+                            &row.full_path,
+                            &drag_waker,
+                        );
+                    }
                     if !is_dir && resp.hovered() {
                         // One hover target includes the icon and the space between
                         // columns. Keep the neighboring rows clear for comparison.
@@ -657,6 +670,8 @@ impl AradForgeApp {
                                     ui.text(note).font_medium();
                                 }
                                 ui.text(&row.full_path);
+                                #[cfg(any(windows, target_os = "macos"))]
+                                ui.text("可拖出原始文件").text_sm().muted();
                             });
                     }
 
@@ -1225,6 +1240,9 @@ impl AradForgeApp {
                 .as_ref()
                 .map(|c| (c.basename().to_owned(), c.cut));
             let stripe = t.surface.mix(t.foreground, 0.03);
+            let archive = self.session.source_revision;
+            #[cfg(any(windows, target_os = "macos"))]
+            let drag_waker = ui.waker();
             let results = ui
                 .list(res.hits.len())
                 .row_height(t.row_height)
@@ -1269,7 +1287,7 @@ impl AradForgeApp {
                 } else {
                     None
                 };
-                ui.key(&h.path, |ui| {
+                ui.key((archive, &h.path), |ui| {
                     let st = super::menu_target(ui, st, is_sel);
                     let (_, resp) = ui
                         .container(st)
@@ -1305,6 +1323,14 @@ impl AradForgeApp {
                                 },
                             );
                         });
+                    #[cfg(any(windows, target_os = "macos"))]
+                    self.archive_drags.entry(
+                        ui,
+                        &resp,
+                        self.session.source.as_ref(),
+                        &h.path,
+                        &drag_waker,
+                    );
                     let visual_ok = self.session.source_kind_label != "NPK封包"
                         && self.game_data.supports_visual_path(&h.path);
                     let can_edit_tree = self.session.source_can_edit_tree;

@@ -5,6 +5,8 @@ pub(crate) mod about;
 pub(crate) mod ai_assist;
 pub(crate) mod annotation_import;
 pub(crate) mod annotations;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod archive_drag;
 pub(crate) mod archive_drop;
 pub(crate) mod audio;
 pub(crate) mod batch;
