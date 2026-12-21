@@ -670,6 +670,18 @@ impl ProtectedArchive {
         decomp: &mut Decompress,
         body: &mut Vec<u8>,
     ) -> Result<(), String> {
+        let expected = self.read_group_bytes(group, lcg_buf)?;
+        Self::inflate_group(lcg_buf, expected, decomp, body)?;
+        if body.len() != expected {
+            return Err(format!(
+                "分组 {group} 解压长度不符: got={} expected={expected}",
+                body.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_group_bytes(&self, group: usize, bytes: &mut Vec<u8>) -> Result<usize, String> {
         if group >= self.groups.len() {
             return Err(format!("分组索引越界: {group}"));
         }
@@ -678,22 +690,23 @@ impl ProtectedArchive {
         } else {
             0
         };
-        let end = self.groups[group].0 as usize;
-        let expected = self.groups[group].1 as usize;
+        let (end, expected) = self.groups[group];
         self.read_bytes_into(
             (self.body_offset + prev) as u64,
-            end.saturating_sub(prev),
-            lcg_buf,
+            (end as usize).saturating_sub(prev),
+            bytes,
         )?;
-        lcg::core(lcg_buf, lcg::MAGIC_MAIN, lcg::seed_from_key_alt("mAIn"));
-        lcg::zlib_decompress_into(lcg_buf, expected, decomp, body)?;
-        if body.len() != expected {
-            return Err(format!(
-                "分组 {group} 解压长度不符: got={} expected={expected}",
-                body.len()
-            ));
-        }
-        Ok(())
+        Ok(expected as usize)
+    }
+
+    fn inflate_group(
+        compressed: &mut [u8],
+        expected: usize,
+        decoder: &mut Decompress,
+        body: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        lcg::core(compressed, lcg::MAGIC_MAIN, lcg::seed_from_key_alt("mAIn"));
+        lcg::zlib_decompress_into(compressed, expected, decoder, body)
     }
 
     pub fn read_body(&self, group: usize) -> Result<Arc<[u8]>, String> {
@@ -1673,6 +1686,17 @@ impl ProtectedArchive {
         if !self.can_edit() {
             return Err("分段保护 PVF 布局不完整，无法另存".into());
         }
+        // Output rows and their resolved paths are checked against this workspace
+        // before publication. The metadata-only reopen has no searchable path index.
+        if let Some(path) = deleted_paths
+            .iter()
+            .find(|path| self.find_row(path).is_some())
+        {
+            return Err(super::ArchiveSaveError::new(
+                "prepare",
+                format!("已删除的条目仍出现在分段保护 PVF 工作区中: {path}"),
+            ));
+        }
         if !self.has_edits() {
             let preserved_payload_issues = super::write_verified_archive_copy(
                 Some(&self.path),
@@ -1682,7 +1706,7 @@ impl ProtectedArchive {
                 |path| match publish {
                     Publish::Replace => Ok(0),
                     Publish::New | Publish::BackUp(_) => {
-                        self.verify_saved(path, self.groups.len(), deleted_paths, false)
+                        self.verify_saved(path, self.groups.len(), false)
                     }
                 },
             )?;
@@ -1693,7 +1717,7 @@ impl ProtectedArchive {
             });
         }
         if self.structure_modified() {
-            return self.save_rebuilt_with_deleted(out, progress, publish, deleted_paths);
+            return self.save_rebuilt(out, progress, publish);
         }
 
         let raw_head = self
@@ -1814,7 +1838,7 @@ impl ProtectedArchive {
 
                 self.encrypt_segments_in_place(file, progress)
             },
-            |path| self.verify_saved(path, self.groups.len(), deleted_paths, needs_pool_rewrite),
+            |path| self.verify_saved(path, self.groups.len(), needs_pool_rewrite),
         )?;
         progress.store(100, Ordering::Relaxed);
         Ok(SolidArchiveSaveReport {
@@ -1855,12 +1879,11 @@ impl ProtectedArchive {
         Ok(())
     }
 
-    fn save_rebuilt_with_deleted(
+    fn save_rebuilt(
         &self,
         out: &Path,
         progress: &AtomicU32,
         publish: Publish,
-        deleted_paths: &[String],
     ) -> Result<SolidArchiveSaveReport, super::ArchiveSaveError> {
         #[cfg(test)]
         let trace = |stage, start: Instant| {
@@ -2158,7 +2181,7 @@ impl ProtectedArchive {
                 trace("write", start);
                 result
             },
-            |path| self.verify_saved(path, new_group_count, deleted_paths, needs_pool_rewrite),
+            |path| self.verify_saved(path, new_group_count, needs_pool_rewrite),
         )?;
         progress.store(100, Ordering::Relaxed);
         Ok(SolidArchiveSaveReport {
@@ -2248,7 +2271,6 @@ impl ProtectedArchive {
         &self,
         path: &Path,
         expected_groups: usize,
-        deleted_paths: &[String],
         pools_rewritten: bool,
     ) -> Result<usize, String> {
         #[cfg(test)]
@@ -2290,13 +2312,20 @@ impl ProtectedArchive {
         {
             return Err("分段保护 PVF 字符串池未通过回读校验".into());
         }
-        let report = reopened.verify_contents(Some(self));
+        let (report, mismatch) = reopened.verify_contents(Some(self));
         #[cfg(test)]
         let start = trace("pools and all groups", start);
         if report.ok_groups != expected_groups {
             return Err(format!(
                 "分段保护 PVF 分组回读校验异常（通过 {}/{expected_groups}，解压失败 {}，长度不符 {}）",
                 report.ok_groups, report.inflate_errors, report.size_errors
+            ));
+        }
+        if let Some(index) = mismatch {
+            return Err(format!(
+                "分段保护 PVF 条目回读不一致（第 {} 条）: {}",
+                index + 1,
+                self.path_index.path_string(index)
             ));
         }
         if report.invalid_entries != 0 || report.bad_string_refs != 0 {
@@ -2355,58 +2384,36 @@ impl ProtectedArchive {
                     (id as usize & !1) >= wide_risk_from
                 }
         };
-        let check_all_rows = self.structure_modified() || !deleted_paths.is_empty();
-        if check_all_rows {
-            // Compare row IDs against the byte-verified pools, resolving paths only
-            // where pool growth could change the meaning of an original ID.
-            self.records
-                .par_iter()
-                .zip(&reopened.records)
-                .enumerate()
-                .try_for_each(|(index, (original, saved))| {
-                    let expected_size = self
-                        .edits
-                        .get(&index)
-                        .map_or(original.data_size as usize, Vec::len);
-                    if saved.dir_index == original.dir_index
-                        && saved.name_index == original.name_index
-                        && saved.data_type == original.data_type
-                        && saved.data_size as usize == expected_size
-                        && (original.original_index.is_none()
-                            || !(id_needs_path_check(original.dir_index)
-                                || id_needs_path_check(original.name_index))
-                            || path_matches(index, saved))
-                    {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "分段保护 PVF 结构性保存行校验不一致: {}",
-                            self.path_index.path_string(index)
-                        ))
-                    }
-                })?;
-        }
-        for (&index, bytes) in &self.edits {
-            let saved = reopened.records[index];
-            if !path_matches(index, &saved)
-                || saved.data_type != self.records[index].data_type
-                || saved.data_size as usize != bytes.len()
-                || reopened.read_record(index) != *bytes
-            {
-                return Err(format!(
-                    "分段保护 PVF 条目回读不一致: {}",
-                    self.path_index.path_string(index)
-                ));
-            }
-        }
-        if let Some(rm) = deleted_paths
-            .iter()
-            .find(|p| reopened.find_row(p).is_some())
+        let mut path_mismatch = self
+            .edits
+            .keys()
+            .copied()
+            .find(|&index| !path_matches(index, &reopened.records[index]));
+        if path_mismatch.is_none()
+            && (ansi_len > self.base_str_a_len || wide_len > self.base_str_w_len)
         {
-            return Err(format!("已删除的条目仍出现在输出分段保护 PVF 中: {rm}"));
+            // Row IDs already match. Resolve only paths whose pool entries could have changed.
+            path_mismatch =
+                reopened
+                    .records
+                    .par_iter()
+                    .enumerate()
+                    .find_map_first(|(index, record)| {
+                        ((id_needs_path_check(record.dir_index)
+                            || id_needs_path_check(record.name_index))
+                            && !path_matches(index, record))
+                        .then_some(index)
+                    });
+        }
+        if let Some(index) = path_mismatch {
+            return Err(format!(
+                "分段保护 PVF 路径回读不一致（第 {} 条）: {}",
+                index + 1,
+                self.path_index.path_string(index)
+            ));
         }
         #[cfg(test)]
-        trace("row and edited payload checks", start);
+        trace("path checks", start);
         Ok(report.preserved_payload_issues)
     }
 
@@ -2446,10 +2453,10 @@ impl ProtectedArchive {
     }
 
     pub(crate) fn verify_all(&self) -> NkpiVerification {
-        self.verify_contents(None)
+        self.verify_contents(None).0
     }
 
-    fn verify_contents(&self, source: Option<&Self>) -> NkpiVerification {
+    fn verify_contents(&self, source: Option<&Self>) -> (NkpiVerification, Option<usize>) {
         let base_pool_lengths = source
             .filter(|source| {
                 self.str_a.len() > source.base_str_a_len || self.str_w.len() > source.base_str_w_len
@@ -2467,24 +2474,75 @@ impl ProtectedArchive {
                 invalid_entries += 1;
             }
         }
-        let mut report = (0..self.groups.len())
+        let (mut report, mismatch) = by_group
             .into_par_iter()
+            .enumerate()
             .map_init(
-                || (Vec::new(), Decompress::new(true), Vec::new()),
-                |(compressed, decoder, body), g| {
+                || {
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Decompress::new(true),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                },
+                |(compressed, old_compressed, decoder, body, old_body), (g, rows)| {
                     let mut part = NkpiVerification::default();
-                    let expected = self.groups[g].1 as usize;
-                    if self.read_body_into(g, compressed, decoder, body).is_err() {
+                    let Ok(expected) = self.read_group_bytes(g, compressed) else {
                         part.inflate_errors += 1;
-                        return part;
+                        return (part, None);
+                    };
+                    // A rebuilt group can move to a new index. Its unedited rows
+                    // still refer to the same source group in the workspace.
+                    let original = source.and_then(|source| {
+                        let index = rows.iter().copied().find(|index| {
+                            source.records[*index].original_index.is_some()
+                                && !source.edits.contains_key(index)
+                        })?;
+                        let group = source.records[index].group_index as usize;
+                        let matched =
+                            source
+                                .read_group_bytes(group, old_compressed)
+                                .and_then(|old_len| {
+                                    if old_len == expected && *old_compressed == *compressed {
+                                        return Ok(true);
+                                    }
+                                    Self::inflate_group(
+                                        old_compressed,
+                                        old_len,
+                                        decoder,
+                                        old_body,
+                                    )?;
+                                    if old_body.len() != old_len {
+                                        return Err("源分组解压长度不符".into());
+                                    }
+                                    Ok(false)
+                                });
+                        Some((index, group, matched))
+                    });
+                    if Self::inflate_group(compressed, expected, decoder, body).is_err() {
+                        part.inflate_errors += 1;
+                        return (part, None);
                     }
                     if body.len() != expected {
                         part.size_errors += 1;
-                        return part;
+                        return (part, None);
                     }
                     part.ok_groups = 1;
                     part.total_bytes = body.len() as u64;
-                    for &idx in &by_group[g] {
+                    let original = match original {
+                        Some((_, group, Ok(true))) => Some((group, body.as_slice())),
+                        Some((_, group, Ok(false))) => Some((group, old_body.as_slice())),
+                        Some((index, _, Err(_))) => return (part, Some(index)),
+                        None => None,
+                    };
+                    if let Some(source) = source
+                        && let Err(index) = self.compare_saved_group(source, &rows, body, original)
+                    {
+                        return (part, Some(index));
+                    }
+                    for idx in rows {
                         let r = self.records[idx];
                         let start = r.data_offset as usize;
                         let end = start.saturating_add(r.data_size as usize);
@@ -2496,16 +2554,19 @@ impl ProtectedArchive {
                             .edits
                             .get(&idx)
                             .map_or(&body[start..end], Vec::as_slice);
-                        let original = source.filter(|source| !source.edits.contains_key(&idx));
+                        let old_pool = base_pool_lengths.filter(|_| {
+                            source.is_some_and(|source| !source.edits.contains_key(&idx))
+                        });
                         let mut rebound = false;
                         let (invalid, bad_refs) =
                             NkpiVerification::payload_issues(r.data_type as i32, slice, |id| {
+                                if old_pool
+                                    .is_some_and(|(ansi, wide)| string_id_in_bounds(id, ansi, wide))
+                                {
+                                    return true;
+                                }
                                 let valid = self.is_valid_string_id(id);
-                                rebound |= valid
-                                    && original.is_some()
-                                    && base_pool_lengths.is_some_and(|(ansi, wide)| {
-                                        !string_id_in_bounds(id, ansi, wide)
-                                    });
+                                rebound |= valid && old_pool.is_some();
                                 valid
                             });
                         let issues = usize::from(invalid) + bad_refs;
@@ -2513,19 +2574,22 @@ impl ProtectedArchive {
                             // Growing a pool must not give an untouched invalid ID a target.
                             part.bad_string_refs += 1;
                         } else if issues > 0
-                            && original
-                                .is_some_and(|source| source.matches_original_record(idx, r, slice))
+                            && source.is_some_and(|source| !source.edits.contains_key(&idx))
                         {
+                            // The payload bytes already matched the original above.
                             part.preserved_payload_issues += issues;
                         } else {
                             part.invalid_entries += usize::from(invalid);
                             part.bad_string_refs += bad_refs;
                         }
                     }
-                    part
+                    (part, None)
                 },
             )
-            .reduce(NkpiVerification::default, NkpiVerification::merge);
+            .reduce(
+                || (NkpiVerification::default(), None),
+                |(left, a), (right, b)| (left.merge(right), a.into_iter().chain(b).min()),
+            );
         report.invalid_entries += invalid_entries;
         for idx in new_entries {
             let r = self.records[idx];
@@ -2546,33 +2610,48 @@ impl ProtectedArchive {
             report.invalid_entries += usize::from(invalid);
             report.bad_string_refs += bad_refs;
         }
-        report
+        (report, mismatch)
     }
 
-    // Only needed for records with an existing payload issue. Compare the original
-    // data and row identity before allowing the issue to survive a verified save.
-    fn matches_original_record(&self, index: usize, saved: ProtectedRecord, bytes: &[u8]) -> bool {
-        let original = self.records[index];
-        if original.original_index.is_none()
-            || (
-                original.dir_index,
-                original.name_index,
-                original.data_type,
-                original.data_size,
-            ) != (
-                saved.dir_index,
-                saved.name_index,
-                saved.data_type,
-                saved.data_size,
-            )
-        {
-            return false;
+    fn compare_saved_group(
+        &self,
+        source: &Self,
+        rows: &[usize],
+        body: &[u8],
+        original: Option<(usize, &[u8])>,
+    ) -> Result<(), usize> {
+        for &index in rows {
+            let saved = self.records[index];
+            let expected = source.records[index];
+            let edit = source.edits.get(&index);
+            if (saved.dir_index, saved.name_index, saved.data_type)
+                != (expected.dir_index, expected.name_index, expected.data_type)
+                || saved.data_size as usize != edit.map_or(expected.data_size as usize, Vec::len)
+            {
+                return Err(index);
+            }
+            let offset = saved.data_offset as usize;
+            let size = saved.data_size as usize;
+            let bytes = if let Some(edit) = edit {
+                edit.as_slice()
+            } else {
+                let (group, original_body) = original.ok_or(index)?;
+                if expected.original_index.is_none() || expected.group_index as usize != group {
+                    return Err(index);
+                }
+                let start = expected.data_offset as usize;
+                if start == offset && std::ptr::eq(body, original_body) {
+                    continue;
+                }
+                original_body
+                    .get(start..start.saturating_add(size))
+                    .ok_or(index)?
+            };
+            if body.get(offset..offset.saturating_add(size)) != Some(bytes) {
+                return Err(index);
+            }
         }
-        self.read_body(original.group_index as usize)
-            .is_ok_and(|body| {
-                let offset = original.data_offset as usize;
-                body.get(offset..offset.saturating_add(original.data_size as usize)) == Some(bytes)
-            })
+        Ok(())
     }
 
     pub fn search(
@@ -2706,12 +2785,15 @@ mod tests {
         build_protected_pvf_with_extra_script(seg_key, None)
     }
 
-    fn build_protected_pvf_with_extra_script(seg_key: &[u8; 32], extra_id: Option<i32>) -> Vec<u8> {
+    fn build_protected_pvf_with_extra_script(
+        seg_key: &[u8; 32],
+        extra: Option<(i32, i32)>,
+    ) -> Vec<u8> {
         let mut str_a = Vec::new();
         str_a.extend_from_slice(b"equipment\0");
         str_a.extend_from_slice(b"test.equ\0");
         str_a.extend_from_slice(b"n_string.str\0");
-        if extra_id.is_some() {
+        if extra.is_some() {
             str_a.extend_from_slice(b"neighbor.skl\0");
         }
 
@@ -2755,10 +2837,10 @@ mod tests {
         let str_off = body_plain.len() as u32;
         let str_len = str_entry.len() as u32;
         body_plain.extend_from_slice(&str_entry);
-        let extra_row = extra_id.map(|id| {
+        let extra_row = extra.map(|(name_id, id)| {
             let offset = body_plain.len() as u32;
             push(&mut body_plain, 3, id);
-            (64, -1, offset, 5, 1)
+            (name_id, -1, offset, 5, 1)
         });
 
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
@@ -2833,7 +2915,7 @@ mod tests {
                 .unwrap(),
             )
         };
-        let original = build_protected_pvf_with_extra_script(&key, Some(i32::MAX));
+        let original = build_protected_pvf_with_extra_script(&key, Some((64, i32::MAX)));
         std::fs::write(&input, &original).unwrap();
         let source = open(&input);
         let untouched = source.read_file("neighbor.skl");
@@ -2892,7 +2974,7 @@ mod tests {
         let output = dir.path().join("output.pvf");
         // The first wide string appended by this edit would start at offset 48.
         let id = 49;
-        let original = build_protected_pvf_with_extra_script(&key, Some(id));
+        let original = build_protected_pvf_with_extra_script(&key, Some((64, id)));
         std::fs::write(&input, &original).unwrap();
         let archive = ProtectedArchive::open_with_keys(
             &input,
@@ -2917,6 +2999,111 @@ mod tests {
         assert!(message.contains("字符串引用 1"), "{message}");
         assert!(!output.exists());
         assert_eq!(std::fs::read(&input).unwrap(), original);
+    }
+
+    fn open_protected_fixture(path: &Path) -> ProtectedArchive {
+        ProtectedArchive::open_with_keys(
+            path,
+            vec![0x5a; 32],
+            [0x11; 32],
+            "synthetic".into(),
+            EncodingChoice::Auto,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn protected_tag_edit_rejects_rebinding_an_untouched_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.pvf");
+        let output = dir.path().join("output.pvf");
+        // The third row starts with a valid payload and a missing filename.
+        let original = build_protected_pvf_with_extra_script(&[0x5a; 32], Some((49, 1)));
+        std::fs::write(&input, &original).unwrap();
+        let archive = open_protected_fixture(&input);
+        assert!(archive.path_index.path_string(2).is_empty());
+        assert_eq!(archive.verify_all().bad_string_refs, 0);
+        let mut session = WorkspaceSession::for_cli(Source::Protected(archive), false);
+        session.decompile_mode = DecompileMode::Compatible;
+        let script = session.select_file("equipment/test.equ").unwrap().text;
+        let added = format!("{}\n\n[added tag]\n", script.trim_end());
+        assert!(matches!(
+            session.apply_edit(&added),
+            EditOutcome::Applied { .. }
+        ));
+
+        let message = session.save_verified_copy(&output).unwrap_err();
+        assert!(message.contains("路径"), "{message}");
+        assert!(!output.exists());
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+    }
+
+    #[test]
+    fn protected_verify_rejects_a_changed_but_valid_untouched_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.pvf");
+        let output = dir.path().join("output.pvf");
+        std::fs::write(&input, build_synthetic_protected_pvf(&[0x5a; 32])).unwrap();
+        let archive = open_protected_fixture(&input);
+        let mut altered = open_protected_fixture(&input);
+        let mut bytes = altered.read_by_path("n_string.str");
+        bytes[2] = b'x';
+        altered.write_file_by_path("n_string.str", &bytes).unwrap();
+        altered.save(&output, &AtomicU32::new(0)).unwrap();
+        let message = archive.verify_saved(&output, 1, false).unwrap_err();
+        assert!(message.contains("n_string.str"), "{message}");
+    }
+
+    #[test]
+    fn protected_verified_save_rejects_a_path_still_present_after_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.pvf");
+        let output = dir.path().join("output.pvf");
+        std::fs::write(&input, build_synthetic_protected_pvf(&[0x5a; 32])).unwrap();
+        let archive = open_protected_fixture(&input);
+        let error = archive
+            .save_diagnosed_with_deleted(
+                &output,
+                &AtomicU32::new(0),
+                Publish::New,
+                &["equipment/test.equ".to_owned()],
+            )
+            .unwrap_err();
+        assert!(error.message.contains("已删除"), "{}", error.message);
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn protected_verified_save_checks_an_unchanged_group_after_renumbering() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.pvf");
+        let intermediate = dir.path().join("intermediate.pvf");
+        let output = dir.path().join("output.pvf");
+        std::fs::write(&input, build_synthetic_protected_pvf(&[0x5a; 32])).unwrap();
+        let mut archive = open_protected_fixture(&input);
+        let bytes = b"payload";
+        assert!(
+            archive
+                .try_upsert_file_with_type("added.bin", bytes, Some(2))
+                .unwrap()
+        );
+        let progress = AtomicU32::new(0);
+        archive.save(&intermediate, &progress).unwrap();
+
+        let mut archive = open_protected_fixture(&intermediate);
+        let deleted = ["equipment/test.equ".to_owned(), "n_string.str".to_owned()];
+        assert_eq!(archive.find("added.bin").unwrap().group_index, 1);
+        assert_eq!(
+            archive.take_files(deleted.iter().map(String::as_str)).len(),
+            2
+        );
+        archive
+            .save_diagnosed_with_deleted(&output, &progress, Publish::New, &deleted)
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        let reopened = open_protected_fixture(&output);
+        assert_eq!(reopened.find("added.bin").unwrap().group_index, 0);
+        assert_eq!(reopened.read_by_path("added.bin"), bytes);
+        assert!(deleted.iter().all(|path| reopened.find(path).is_none()));
     }
 
     #[test]
