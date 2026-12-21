@@ -1665,7 +1665,7 @@ fn offscreen_previews_icons_from_scripts_with_or_without_list_entries() {
     let root = std::env::temp_dir().join(format!("arad_forge_item_icons_{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let img = build_synthetic_v2_img();
-    let wide = build_synthetic_v2_img_with_size(8, 4);
+    let wide = build_synthetic_v2_img_with_size(108, 54);
     std::fs::write(
         root.join("sprite_item.npk"),
         build_synthetic_npk(&[
