@@ -636,14 +636,15 @@ dependencies = [
 
 [[package]]
 name = "cpui"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "238c63fa9c57ca44f14883eba22430314958aabe1a27d6872f11a95a30049687"
+checksum = "0b3466031864764c2d591821e232f716909dae43a9414613b539726e42946acc"
 dependencies = [
  "accesskit",
  "accesskit_winit",
  "cpui-icons",
  "cpui-render",
+ "encoding_rs",
  "icu_segmenter",
  "jni",
  "js-sys",
@@ -668,15 +669,15 @@ dependencies = [
 
 [[package]]
 name = "cpui-icons"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d251bf5fa820a78614674f5e28c3fa4f48600cd6f52af32af5d3514403a0b40"
+checksum = "6d51f0c7bf121307a9761bd66107007fc58ffd8332cd782adc6ea844f892b99c"
 
 [[package]]
 name = "cpui-render"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "923e5953e7bfdd3f512db2dc91292524b912d2b0ef46626b7c46cf3378fd6d8b"
+checksum = "522fc3fc1aad4958923f488980df9aeb12c99b725cd1add91ab55faf0629104d"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -701,7 +702,6 @@ dependencies = [
  "wayland-client",
  "web-sys",
  "web-time",
- "windows",
  "windows-sys 0.59.0",
  "winit",
  "x11rb",
