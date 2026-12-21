@@ -27,12 +27,13 @@ use crate::core::archive::crypto::{normalize_archive_path, read_u32_le};
 use crate::core::archive::lcg;
 use crate::core::archive::nkpi::archive::{
     INTERN_CACHE_MAX, NEW_GROUP_MAX_BYTES, NamePools, NameTagIds, NkpiVerification, SIG_NKPI,
-    SolidGroupLru, ansi_representable, build_nkpi_hash_block, encode_info_string_pools,
-    encoding_from_codepage, infer_nkpi_data_type, intern_path_component, intern_string_batch,
-    is_list_like_path, is_valid_pool_string_id, lookup_all_pool_string_ids, lookup_pool_string_ids,
-    nkpi_entry_name, parse_info_string_pools, parse_nkpi_n_string_pairs, resolve_from_pools,
-    resolve_unique_pool_strings, scan_link_keys_in_pools, script_references_wide_after, size_field,
-    validate_nkpi_script_tokens, verify_hsrm_layout,
+    SolidArchiveSaveReport, SolidGroupLru, ansi_representable, build_nkpi_hash_block,
+    encode_info_string_pools, encoding_from_codepage, infer_nkpi_data_type, intern_path_component,
+    intern_string_batch, is_list_like_path, is_valid_pool_string_id, lookup_all_pool_string_ids,
+    lookup_pool_string_ids, nkpi_entry_name, parse_info_string_pools, parse_nkpi_n_string_pairs,
+    resolve_from_pools, resolve_unique_pool_strings, scan_link_keys_in_pools,
+    script_references_wide_after, size_field, string_id_in_bounds, validate_nkpi_script_tokens,
+    verify_hsrm_layout,
 };
 use crate::core::archive::nkpi::decompiler::{
     NkpiHeaderLayout, read_utf16le_cstr, scan_ansi_pool, scan_wide_pool, split_token_stream,
@@ -1668,25 +1669,28 @@ impl ProtectedArchive {
         progress: &AtomicU32,
         publish: Publish,
         deleted_paths: &[String],
-    ) -> Result<usize, super::ArchiveSaveError> {
+    ) -> Result<SolidArchiveSaveReport, super::ArchiveSaveError> {
         if !self.can_edit() {
             return Err("分段保护 PVF 布局不完整，无法另存".into());
         }
         if !self.has_edits() {
-            super::write_verified_archive_copy(
+            let preserved_payload_issues = super::write_verified_archive_copy(
                 Some(&self.path),
                 out,
                 publish,
                 |file| file.write_all(&self.mmap),
                 |path| match publish {
-                    Publish::Replace => Ok(()),
+                    Publish::Replace => Ok(0),
                     Publish::New | Publish::BackUp(_) => {
                         self.verify_saved(path, self.groups.len(), deleted_paths, false)
                     }
                 },
             )?;
             progress.store(100, Ordering::Relaxed);
-            return Ok(self.groups.len());
+            return Ok(SolidArchiveSaveReport {
+                groups: self.groups.len(),
+                preserved_payload_issues,
+            });
         }
         if self.structure_modified() {
             return self.save_rebuilt_with_deleted(out, progress, publish, deleted_paths);
@@ -1741,7 +1745,7 @@ impl ProtectedArchive {
         };
         let needs_client_pad = seg_count > 0 && self.mmap.len() >= min_client_len;
 
-        super::write_verified_archive_copy(
+        let preserved_payload_issues = super::write_verified_archive_copy(
             Some(&self.path),
             out,
             publish,
@@ -1813,7 +1817,10 @@ impl ProtectedArchive {
             |path| self.verify_saved(path, self.groups.len(), deleted_paths, needs_pool_rewrite),
         )?;
         progress.store(100, Ordering::Relaxed);
-        Ok(self.groups.len())
+        Ok(SolidArchiveSaveReport {
+            groups: self.groups.len(),
+            preserved_payload_issues,
+        })
     }
 
     fn encrypt_segments_in_place(&self, file: &mut File, progress: &AtomicU32) -> io::Result<()> {
@@ -1854,7 +1861,7 @@ impl ProtectedArchive {
         progress: &AtomicU32,
         publish: Publish,
         deleted_paths: &[String],
-    ) -> Result<usize, super::ArchiveSaveError> {
+    ) -> Result<SolidArchiveSaveReport, super::ArchiveSaveError> {
         #[cfg(test)]
         let trace = |stage, start: Instant| {
             if std::env::var_os("ARAD_FORGE_TRACE_PROTECTED_SAVE").is_some() {
@@ -2012,7 +2019,7 @@ impl ProtectedArchive {
         #[cfg(test)]
         let start = trace("group plan", start);
 
-        super::write_verified_archive_copy(
+        let preserved_payload_issues = super::write_verified_archive_copy(
             Some(&self.path),
             out,
             publish,
@@ -2154,7 +2161,10 @@ impl ProtectedArchive {
             |path| self.verify_saved(path, new_group_count, deleted_paths, needs_pool_rewrite),
         )?;
         progress.store(100, Ordering::Relaxed);
-        Ok(new_group_count)
+        Ok(SolidArchiveSaveReport {
+            groups: new_group_count,
+            preserved_payload_issues,
+        })
     }
 
     fn rebuild_group(
@@ -2240,7 +2250,7 @@ impl ProtectedArchive {
         expected_groups: usize,
         deleted_paths: &[String],
         pools_rewritten: bool,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         #[cfg(test)]
         let trace = |stage, start: Instant| {
             if std::env::var_os("ARAD_FORGE_TRACE_PROTECTED_SAVE").is_some() {
@@ -2280,14 +2290,20 @@ impl ProtectedArchive {
         {
             return Err("分段保护 PVF 字符串池未通过回读校验".into());
         }
-        let report = reopened.verify_all();
+        let report = reopened.verify_contents(Some(self));
         #[cfg(test)]
         let start = trace("pools and all groups", start);
-        if report.ok_groups != expected_groups
-            || report.invalid_entries != 0
-            || report.bad_string_refs != 0
-        {
-            return Err("分段保护 PVF 头、组结构或字符串引用未通过回读校验".into());
+        if report.ok_groups != expected_groups {
+            return Err(format!(
+                "分段保护 PVF 分组回读校验异常（通过 {}/{expected_groups}，解压失败 {}，长度不符 {}）",
+                report.ok_groups, report.inflate_errors, report.size_errors
+            ));
+        }
+        if report.invalid_entries != 0 || report.bad_string_refs != 0 {
+            return Err(format!(
+                "分段保护 PVF 回读校验有新增异常（条目 {}，字符串引用 {}）",
+                report.invalid_entries, report.bad_string_refs
+            ));
         }
         let directory_encoding = encoding_from_codepage(reopened.codepage);
         let resolve = |id: u32| {
@@ -2391,7 +2407,7 @@ impl ProtectedArchive {
         }
         #[cfg(test)]
         trace("row and edited payload checks", start);
-        Ok(())
+        Ok(report.preserved_payload_issues)
     }
 
     pub fn entry_size(&self, path_lower: &str) -> Option<usize> {
@@ -2430,6 +2446,15 @@ impl ProtectedArchive {
     }
 
     pub(crate) fn verify_all(&self) -> NkpiVerification {
+        self.verify_contents(None)
+    }
+
+    fn verify_contents(&self, source: Option<&Self>) -> NkpiVerification {
+        let base_pool_lengths = source
+            .filter(|source| {
+                self.str_a.len() > source.base_str_a_len || self.str_w.len() > source.base_str_w_len
+            })
+            .map(|source| (source.base_str_a_len, source.base_str_w_len));
         let mut by_group: Vec<Vec<usize>> = vec![Vec::new(); self.groups.len()];
         let mut new_entries = Vec::new();
         let mut invalid_entries = 0usize;
@@ -2471,44 +2496,30 @@ impl ProtectedArchive {
                             .edits
                             .get(&idx)
                             .map_or(&body[start..end], Vec::as_slice);
-                        match r.data_type {
-                            1 => {
-                                let Some((_, tokens)) = split_token_stream(slice) else {
-                                    part.invalid_entries += 1;
-                                    continue;
-                                };
-                                let (pairs_ok, bad_refs) =
-                                    validate_nkpi_script_tokens(tokens, |id| {
-                                        self.is_valid_string_id(id)
+                        let original = source.filter(|source| !source.edits.contains_key(&idx));
+                        let mut rebound = false;
+                        let (invalid, bad_refs) =
+                            NkpiVerification::payload_issues(r.data_type as i32, slice, |id| {
+                                let valid = self.is_valid_string_id(id);
+                                rebound |= valid
+                                    && original.is_some()
+                                    && base_pool_lengths.is_some_and(|(ansi, wide)| {
+                                        !string_id_in_bounds(id, ansi, wide)
                                     });
-                                if !pairs_ok {
-                                    part.invalid_entries += 1;
-                                }
-                                part.bad_string_refs += bad_refs;
-                            }
-                            0 => {
-                                if super::nkpi::decompiler::is_nkpi_script(slice)
-                                    && let Some((_, tokens)) = split_token_stream(slice)
-                                {
-                                    let (pairs_ok, bad_refs) =
-                                        validate_nkpi_script_tokens(tokens, |id| {
-                                            self.is_valid_string_id(id)
-                                        });
-                                    if !pairs_ok {
-                                        part.invalid_entries += 1;
-                                    }
-                                    part.bad_string_refs += bad_refs;
-                                }
-                            }
-                            2 | 3 => {}
-                            4 => {
-                                if slice.len() <= 4 {
-                                    part.invalid_entries += 1;
-                                }
-                            }
-                            _ => {
-                                part.invalid_entries += 1;
-                            }
+                                valid
+                            });
+                        let issues = usize::from(invalid) + bad_refs;
+                        if rebound {
+                            // Growing a pool must not give an untouched invalid ID a target.
+                            part.bad_string_refs += 1;
+                        } else if issues > 0
+                            && original
+                                .is_some_and(|source| source.matches_original_record(idx, r, slice))
+                        {
+                            part.preserved_payload_issues += issues;
+                        } else {
+                            part.invalid_entries += usize::from(invalid);
+                            part.bad_string_refs += bad_refs;
                         }
                     }
                     part
@@ -2523,46 +2534,45 @@ impl ProtectedArchive {
                 continue;
             };
             report.total_bytes += slice.len() as u64;
-            match r.data_type {
-                1 => {
-                    if let Some((_, tokens)) = split_token_stream(slice) {
-                        let (pairs_ok, bad_refs) =
-                            validate_nkpi_script_tokens(tokens, |id| self.is_valid_string_id(id));
-                        if !pairs_ok {
-                            report.invalid_entries += 1;
-                        }
-                        report.bad_string_refs += bad_refs;
-                    } else {
-                        report.invalid_entries += 1;
-                    }
-                }
-                0 | 2 => {
-                    if super::nkpi::decompiler::is_nkpi_script(slice) {
-                        if let Some((_, tokens)) = split_token_stream(slice) {
-                            let (pairs_ok, bad_refs) = validate_nkpi_script_tokens(tokens, |id| {
-                                self.is_valid_string_id(id)
-                            });
-                            if !pairs_ok {
-                                report.invalid_entries += 1;
-                            }
-                            report.bad_string_refs += bad_refs;
-                        } else {
-                            report.invalid_entries += 1;
-                        }
-                    }
-                }
-                3 => {}
-                4 => {
-                    if slice.len() <= 4 {
-                        report.invalid_entries += 1;
-                    }
-                }
-                _ => {
-                    report.invalid_entries += 1;
-                }
-            }
+            // Also inspect script-shaped binary imports while they are pending.
+            let data_type = if r.data_type == 2 {
+                0
+            } else {
+                r.data_type as i32
+            };
+            let (invalid, bad_refs) = NkpiVerification::payload_issues(data_type, slice, |id| {
+                self.is_valid_string_id(id)
+            });
+            report.invalid_entries += usize::from(invalid);
+            report.bad_string_refs += bad_refs;
         }
         report
+    }
+
+    // Only needed for records with an existing payload issue. Compare the original
+    // data and row identity before allowing the issue to survive a verified save.
+    fn matches_original_record(&self, index: usize, saved: ProtectedRecord, bytes: &[u8]) -> bool {
+        let original = self.records[index];
+        if original.original_index.is_none()
+            || (
+                original.dir_index,
+                original.name_index,
+                original.data_type,
+                original.data_size,
+            ) != (
+                saved.dir_index,
+                saved.name_index,
+                saved.data_type,
+                saved.data_size,
+            )
+        {
+            return false;
+        }
+        self.read_body(original.group_index as usize)
+            .is_ok_and(|body| {
+                let offset = original.data_offset as usize;
+                body.get(offset..offset.saturating_add(original.data_size as usize)) == Some(bytes)
+            })
     }
 
     pub fn search(
@@ -2693,10 +2703,17 @@ mod tests {
     use crate::service::session::WorkspaceSession;
 
     fn build_synthetic_protected_pvf(seg_key: &[u8; 32]) -> Vec<u8> {
+        build_protected_pvf_with_extra_script(seg_key, None)
+    }
+
+    fn build_protected_pvf_with_extra_script(seg_key: &[u8; 32], extra_id: Option<i32>) -> Vec<u8> {
         let mut str_a = Vec::new();
         str_a.extend_from_slice(b"equipment\0");
         str_a.extend_from_slice(b"test.equ\0");
         str_a.extend_from_slice(b"n_string.str\0");
+        if extra_id.is_some() {
+            str_a.extend_from_slice(b"neighbor.skl\0");
+        }
 
         let mut str_w = Vec::new();
         for s in ["[name]", "旧装备", "[fame value]"] {
@@ -2738,6 +2755,11 @@ mod tests {
         let str_off = body_plain.len() as u32;
         let str_len = str_entry.len() as u32;
         body_plain.extend_from_slice(&str_entry);
+        let extra_row = extra_id.map(|id| {
+            let offset = body_plain.len() as u32;
+            push(&mut body_plain, 3, id);
+            (64, -1, offset, 5, 1)
+        });
 
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
         enc.write_all(&body_plain).unwrap();
@@ -2757,7 +2779,10 @@ mod tests {
         for (name_id, dir_id, off, size, ty) in [
             (20i32, 0i32, equ_off, equ_len, 1i32), // "test.equ" (off 10 -> 20), "equipment" (off 0 -> 0)
             (38i32, -1i32, str_off, str_len, 3i32), // "n_string.str" (off 19 -> 38), root (-1)
-        ] {
+        ]
+        .into_iter()
+        .chain(extra_row)
+        {
             table.extend_from_slice(&name_id.to_le_bytes());
             table.extend_from_slice(&dir_id.to_le_bytes());
             table.extend_from_slice(&0u32.to_le_bytes());
@@ -2768,7 +2793,8 @@ mod tests {
 
         let mut header = [0u8; 48];
         header[..4].copy_from_slice(b"nkpi");
-        header[24..28].copy_from_slice(&2u32.to_le_bytes());
+        let records = (table.len() / RECORD_SIZE) as u32;
+        header[24..28].copy_from_slice(&records.to_le_bytes());
         header[32..36].copy_from_slice(&(body_comp.len() as u32).to_le_bytes());
         header[36..40].copy_from_slice(&1u32.to_le_bytes());
         header[40..44].copy_from_slice(&(hsrm.len() as u32).to_le_bytes());
@@ -2788,6 +2814,109 @@ mod tests {
         let encrypted_head = aes256_cbc_encrypt_zero_iv(&raw[..take], seg_key);
         raw[..take].copy_from_slice(&encrypted_head);
         raw
+    }
+
+    #[test]
+    fn protected_tag_edits_preserve_unrelated_invalid_references() {
+        let key = [0x5a; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.pvf");
+        let open = |path: &Path| {
+            Source::Protected(
+                ProtectedArchive::open_with_keys(
+                    path,
+                    key.to_vec(),
+                    [0x11; 32],
+                    "synthetic".into(),
+                    EncodingChoice::Auto,
+                )
+                .unwrap(),
+            )
+        };
+        let original = build_protected_pvf_with_extra_script(&key, Some(i32::MAX));
+        std::fs::write(&input, &original).unwrap();
+        let source = open(&input);
+        let untouched = source.read_file("neighbor.skl");
+        assert_eq!(untouched.len(), 5);
+        assert_eq!(source.verify().bad_count, 1);
+
+        let path = "equipment/test.equ";
+        let mut session = WorkspaceSession::for_cli(source, false);
+        session.decompile_mode = DecompileMode::Compatible;
+        let script = session.select_file(path).unwrap().text;
+        let added = format!("{}\n\n[added tag]\n", script.trim_end());
+        assert!(matches!(
+            session.apply_edit(&added),
+            EditOutcome::Applied { .. }
+        ));
+
+        let output = dir.path().join("added.pvf");
+        let summary = session.save_verified_copy(&output).unwrap();
+        assert!(summary.contains("bad=1"), "{summary}");
+        let source = open(&output);
+        assert_eq!(source.verify().bad_count, 1);
+        assert_eq!(source.read_file("neighbor.skl"), untouched);
+
+        let mut session = WorkspaceSession::for_cli(source, false);
+        session.decompile_mode = DecompileMode::Compatible;
+        let script = session.select_file(path).unwrap().text;
+        assert!(script.contains("[added tag]"));
+        let deleted = script.replace("[added tag]", "");
+        assert!(matches!(
+            session.apply_edit(&deleted),
+            EditOutcome::Applied { .. }
+        ));
+
+        let output = dir.path().join("deleted.pvf");
+        session.save_verified_copy(&output).unwrap();
+        let source = open(&output);
+        assert_eq!(source.verify().bad_count, 1);
+        assert_eq!(source.read_file("neighbor.skl"), untouched);
+        let mut session = WorkspaceSession::for_cli(source, false);
+        session.decompile_mode = DecompileMode::Compatible;
+        assert!(
+            !session
+                .select_file(path)
+                .unwrap()
+                .text
+                .contains("[added tag]")
+        );
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+    }
+
+    #[test]
+    fn protected_tag_edit_rejects_rebinding_an_untouched_reference() {
+        let key = [0x5a; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.pvf");
+        let output = dir.path().join("output.pvf");
+        // The first wide string appended by this edit would start at offset 48.
+        let id = 49;
+        let original = build_protected_pvf_with_extra_script(&key, Some(id));
+        std::fs::write(&input, &original).unwrap();
+        let archive = ProtectedArchive::open_with_keys(
+            &input,
+            key.to_vec(),
+            [0x11; 32],
+            "synthetic".into(),
+            EncodingChoice::Auto,
+        )
+        .unwrap();
+        assert!(!archive.is_valid_string_id(id));
+        let source = Source::Protected(archive);
+        assert_eq!(source.verify().bad_count, 1);
+        let mut session = WorkspaceSession::for_cli(source, false);
+        session.decompile_mode = DecompileMode::Compatible;
+        let script = session.select_file("equipment/test.equ").unwrap().text;
+        let added = format!("{}\n\n[added tag]\n", script.trim_end());
+        assert!(matches!(
+            session.apply_edit(&added),
+            EditOutcome::Applied { .. }
+        ));
+        let message = session.save_verified_copy(&output).unwrap_err();
+        assert!(message.contains("字符串引用 1"), "{message}");
+        assert!(!output.exists());
+        assert_eq!(std::fs::read(&input).unwrap(), original);
     }
 
     #[test]

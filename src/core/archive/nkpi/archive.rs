@@ -101,9 +101,25 @@ pub struct NkpiEntry {
 }
 
 #[derive(Debug)]
-pub(in crate::core::archive) struct NkpiSaveReport {
+pub(in crate::core::archive) struct SolidArchiveSaveReport {
     pub groups: usize,
     pub preserved_payload_issues: usize,
+}
+
+impl SolidArchiveSaveReport {
+    pub fn summary(&self, format: &str, files: usize) -> String {
+        let Self {
+            groups,
+            preserved_payload_issues: bad,
+        } = *self;
+        if bad > 0 {
+            format!(
+                "{format} 校验: groups ok={groups}/{groups}, bad={bad}（保留源包已有的条目或字符串引用异常）"
+            )
+        } else {
+            format!("{format} 校验: groups ok={groups}/{groups}, files ok={files}, bad=0")
+        }
+    }
 }
 
 /// Removed NKPI entry snapshot preserved for lossless undo/redo.
@@ -1123,7 +1139,7 @@ impl NkpiArchive {
         progress: &AtomicU32,
         publish: Publish,
         deleted_paths: &[String],
-    ) -> Result<NkpiSaveReport, crate::core::archive::ArchiveSaveError> {
+    ) -> Result<SolidArchiveSaveReport, crate::core::archive::ArchiveSaveError> {
         if !self.can_edit() {
             return Err("NKPI 布局不完整，无法另存".into());
         }
@@ -1141,7 +1157,7 @@ impl NkpiArchive {
                 },
             )?;
             progress.store(100, Ordering::Relaxed);
-            return Ok(NkpiSaveReport {
+            return Ok(SolidArchiveSaveReport {
                 groups: self.groups.len(),
                 preserved_payload_issues,
             });
@@ -1247,7 +1263,7 @@ impl NkpiArchive {
             |path| self.verify_saved(path, self.groups.len(), needs_pool_rewrite, deleted_paths),
         )?;
         progress.store(100, Ordering::Relaxed);
-        Ok(NkpiSaveReport {
+        Ok(SolidArchiveSaveReport {
             groups: self.groups.len(),
             preserved_payload_issues,
         })
@@ -1259,7 +1275,7 @@ impl NkpiArchive {
         progress: &AtomicU32,
         publish: Publish,
         deleted_paths: &[String],
-    ) -> Result<NkpiSaveReport, crate::core::archive::ArchiveSaveError> {
+    ) -> Result<SolidArchiveSaveReport, crate::core::archive::ArchiveSaveError> {
         if !self.supports_tree_ops() {
             return Err("当前 NKPI 封包布局不支持重建目录表".into());
         }
@@ -1503,7 +1519,7 @@ impl NkpiArchive {
             |path| self.verify_saved(path, new_group_count, needs_pool_rewrite, deleted_paths),
         )?;
         progress.store(100, Ordering::Relaxed);
-        Ok(NkpiSaveReport {
+        Ok(SolidArchiveSaveReport {
             groups: new_group_count,
             preserved_payload_issues,
         })
@@ -1721,24 +1737,25 @@ impl NkpiArchive {
                         {
                             // An out-of-range ID must not acquire a target in an untouched script.
                             let mut rebound = false;
-                            let issues = Self::payload_issues(entry.data_type, bytes, |id| {
-                                if string_id_in_bounds(
-                                    id,
-                                    source.base_str_a_len,
-                                    source.base_str_w_len,
-                                ) {
-                                    return true;
-                                }
-                                let newly_valid = self.is_valid_string_id(id);
-                                rebound |= newly_valid;
-                                newly_valid
-                            });
+                            let issues =
+                                NkpiVerification::payload_issues(entry.data_type, bytes, |id| {
+                                    if string_id_in_bounds(
+                                        id,
+                                        source.base_str_a_len,
+                                        source.base_str_w_len,
+                                    ) {
+                                        return true;
+                                    }
+                                    let newly_valid = self.is_valid_string_id(id);
+                                    rebound |= newly_valid;
+                                    newly_valid
+                                });
                             if rebound {
                                 return (report, Some(index));
                             }
                             issues
                         } else {
-                            Self::payload_issues(entry.data_type, bytes, |id| {
+                            NkpiVerification::payload_issues(entry.data_type, bytes, |id| {
                                 self.is_valid_string_id(id)
                             })
                         };
@@ -1768,30 +1785,13 @@ impl NkpiArchive {
             };
             report.total_bytes += bytes.len() as u64;
             let (invalid, bad_refs) =
-                Self::payload_issues(entry.data_type, bytes, |id| self.is_valid_string_id(id));
+                NkpiVerification::payload_issues(entry.data_type, bytes, |id| {
+                    self.is_valid_string_id(id)
+                });
             report.invalid_entries += usize::from(invalid);
             report.bad_string_refs += bad_refs;
         }
         (report, mismatch)
-    }
-
-    fn payload_issues(
-        data_type: i32,
-        bytes: &[u8],
-        is_valid_id: impl FnMut(i32) -> bool,
-    ) -> (bool, usize) {
-        match data_type {
-            1 => (),
-            0 if super::decompiler::is_nkpi_script(bytes) => (),
-            0 | 2 | 3 => return (false, 0),
-            4 => return (bytes.len() <= 4, 0),
-            _ => return (true, 0),
-        }
-        let Some((_, tokens)) = split_token_stream(bytes) else {
-            return (true, 0);
-        };
-        let (pairs_ok, bad_refs) = validate_nkpi_script_tokens(tokens, is_valid_id);
-        (!pairs_ok, bad_refs)
     }
 
     // Reuse the decoded output for byte-identical solid groups. A rebuilt group
@@ -2459,6 +2459,25 @@ pub(crate) struct NkpiVerification {
 }
 
 impl NkpiVerification {
+    pub(in crate::core::archive) fn payload_issues(
+        data_type: i32,
+        bytes: &[u8],
+        is_valid_id: impl FnMut(i32) -> bool,
+    ) -> (bool, usize) {
+        match data_type {
+            1 => (),
+            0 if super::decompiler::is_nkpi_script(bytes) => (),
+            0 | 2 | 3 => return (false, 0),
+            4 => return (bytes.len() <= 4, 0),
+            _ => return (true, 0),
+        }
+        let Some((_, tokens)) = split_token_stream(bytes) else {
+            return (true, 0);
+        };
+        let (pairs_ok, bad_refs) = validate_nkpi_script_tokens(tokens, is_valid_id);
+        (!pairs_ok, bad_refs)
+    }
+
     fn group_error(&self, expected_groups: usize) -> String {
         format!(
             "NKPI 分组回读校验异常（通过 {}/{expected_groups}，解压失败 {}，长度不符 {}）",
@@ -3140,7 +3159,11 @@ pub(in crate::core::archive) fn is_valid_pool_string_id(
     string_id_in_bounds(magic_offset, str_a.len(), str_w.len())
 }
 
-fn string_id_in_bounds(magic_offset: i32, ansi_len: usize, wide_len: usize) -> bool {
+pub(in crate::core::archive) fn string_id_in_bounds(
+    magic_offset: i32,
+    ansi_len: usize,
+    wide_len: usize,
+) -> bool {
     if magic_offset < 0 {
         return false;
     }
