@@ -12,7 +12,7 @@
 
 ### 开源依赖与二进制分发
 
-在 Windows x64 MSVC 上，`0.1.5` 的默认配置与无 GUI 配置使用与 GPL-3.0 兼容的许可证。CPUI、cpui-icons 和 cpui-render 锁定为 0.4.0，采用 Apache-2.0。部分依赖同时带有其他条款，例如 encoding_rs 的 BSD-3-Clause 声明，以及 Unicode 数据的 Unicode-3.0 声明。多重许可中用 `AND` 连接的条款同时适用。
+在 Windows x64 MSVC 上，`0.1.5` 的默认配置与无 GUI 配置使用与 GPL-3.0 兼容的许可证。CPUI、cpui-icons 和 cpui-render 锁定为 0.4.2，采用 Apache-2.0。部分依赖同时带有其他条款，例如 encoding_rs 的 BSD-3-Clause 声明，以及 Unicode 数据的 Unicode-3.0 声明。多重许可中用 `AND` 连接的条款同时适用。
 
 更新锁文件或发布到其他目标时，重新核对构建和运行依赖。以下命令输出 Windows x64 默认配置和无 GUI 配置的依赖树及许可证表达式。
 

@@ -7,11 +7,12 @@ description = "Desktop workbench and automation tools for DNF PVF and NPK archiv
 
 [features]
 default = ["gui"]
-gui = ["dep:cpui", "dep:serde", "dep:serde_json"]
+gui = ["dep:cpui", "dep:cpui-render", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 aes = "0.8"
-cpui = { version = "0.4.1", optional = true }
+cpui = { version = "0.4.2", optional = true }
+cpui-render = { version = "0.4.2", optional = true }
 crc32fast = "1.5.6"
 encoding_rs = "0.8.44"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }

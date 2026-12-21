@@ -1877,7 +1877,7 @@ fn capture_ui_review() {
     review.capture("10-go-to-line", &["跳转到行"]);
     review.escape();
     review.shortcut("ctrl-shift-o");
-    review.capture("11-go-to-symbol", &["@"]);
+    review.capture("11-go-to-symbol", &["搜索词条"]);
     review.escape();
     review.click("全部标签");
     review.capture("12-open-tabs", &["swordman.str"]);

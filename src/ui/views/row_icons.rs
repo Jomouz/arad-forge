@@ -10,6 +10,7 @@ use std::{
 
 use cpui::{Bitmap, IconName, Ui};
 
+use super::thumbnail::scaled_thumbnail;
 use crate::{
     core::{
         archive::Source,
@@ -17,7 +18,7 @@ use crate::{
         game_data::{
             GameIndex, Icon, SkillPreview, read_item_tree_fields, read_script_tree_fields,
         },
-        media::{DecodedImage, ImagePackLibrary},
+        media::ImagePackLibrary,
     },
     service::{StepMutation, WorkspaceSession},
 };
@@ -47,7 +48,9 @@ impl Thumbnails {
         active().then_some(())?;
         let image = icon.decode_while(packs, Some(&active));
         active().then_some(())?;
-        let bitmap = image.and_then(thumbnail);
+        // Keep enough pixels for HiDPI without retaining full decoded frames.
+        let bitmap = image.and_then(|image| scaled_thumbnail(image, ICON_EDGE * 3, &active));
+        active().then_some(())?;
         if self.frames.len() == CACHE_LIMIT
             && let Some(old) = self.order.pop_front()
         {
@@ -474,37 +477,6 @@ impl RowIcons {
             }
         });
     }
-}
-
-fn thumbnail(image: DecodedImage) -> Option<Bitmap> {
-    // Keep enough pixels for high-DPI displays without retaining whole NPK frames.
-    const MAX_EDGE: u32 = ICON_EDGE * 3;
-    scaled_thumbnail(image, MAX_EDGE)
-}
-
-pub(super) fn scaled_thumbnail(image: DecodedImage, max_edge: u32) -> Option<Bitmap> {
-    let DecodedImage {
-        width,
-        height,
-        rgba,
-        ..
-    } = image;
-    let edge = width.max(height);
-    if edge <= max_edge {
-        return Bitmap::from_rgba(width, height, rgba);
-    }
-    let w = (width * max_edge / edge).max(1);
-    let h = (height * max_edge / edge).max(1);
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let pixel = ((y * height as usize / h as usize) * width as usize
-                + x * width as usize / w as usize)
-                * 4;
-            pixels.extend_from_slice(&rgba[pixel..pixel + 4]);
-        }
-    }
-    Bitmap::from_rgba(w, h, pixels)
 }
 
 pub(super) fn render_icon(ui: &mut Ui<'_>, bitmap: Option<&Bitmap>, file: &str) {

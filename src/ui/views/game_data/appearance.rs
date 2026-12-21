@@ -5,9 +5,9 @@ use super::{Action, GameDataUi, list_button, preview_bitmap};
 use crate::{
     core::game_data::{GameIndex, Item, Reference, ReferenceKind, Visual},
     service::WorkspaceSession,
-    ui::views::row_icons::scaled_thumbnail,
+    ui::views::thumbnail::scaled_thumbnail,
 };
-use cpui::{Bitmap, Scrollbar, Ui};
+use cpui::{Bitmap, IconName, Scrollbar, Ui};
 use std::{
     sync::{Arc, mpsc},
     time::Duration,
@@ -62,7 +62,8 @@ impl Cache {
             };
             let view = Arc::new(build(&guard));
             drop(guard);
-            let pending = session.media.packs().map(|packs| {
+            let has_media = view.outfit.is_some() || view.rows.iter().any(|row| row.icon.is_some());
+            let pending = session.media.packs().filter(|_| has_media).map(|packs| {
                 let (tx, rx) = mpsc::channel();
                 let packs = Arc::clone(packs);
                 let data = Arc::clone(&view);
@@ -78,8 +79,11 @@ impl Cache {
                             row.icon
                                 .as_ref()
                                 .and_then(|icon| icon.decode_while(&packs, Some(&active)))
-                                .and_then(|image| scaled_thumbnail(image, 192)),
+                                .and_then(|image| scaled_thumbnail(image, 192, active)),
                         );
+                    }
+                    if !active() {
+                        return;
                     }
                     if let Some(outfit) = &data.outfit
                         && let Some(img) = outfit.render_while(&packs, &active)
@@ -190,11 +194,14 @@ impl Snapshot {
         if let Some(msg) = &view.warning {
             ui.text(msg).text_sm().text_color(theme.warning);
         }
+        let align_item_icons = mounted
+            && matches!(self.key, Key::Item(_))
+            && view.rows.iter().any(|row| row.icon.is_some());
         if !mounted {
             ui.text("未挂载 ImagePacks2 · 仅显示脚本信息")
                 .text_sm()
                 .muted();
-        } else if self.pending.is_some() {
+        } else if self.pending.is_some() && (!align_item_icons || view.outfit.is_some()) {
             ui.text("正在读取图像…").text_sm().muted();
         } else if let Some((bmp, label)) = &self.images.outfit {
             ui.row().w_fill().gap(16).items_center().children(|ui| {
@@ -204,6 +211,7 @@ impl Snapshot {
         } else if view.outfit.is_some() {
             ui.text("未找到匹配的待机图层").muted().text_sm();
         }
+        const ITEM_ICON_EDGE: u32 = 32;
         for (i, row) in view.rows.iter().enumerate() {
             let current = matches!(&self.key, Key::Item(path) if row.path.as_ref()==Some(path));
             let active = current || (selected.is_some() && selected == row.id);
@@ -213,9 +221,31 @@ impl Snapshot {
             let icon = self.images.icons.get(i).and_then(Option::as_ref);
             ui.key(i, |ui| {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    if let Some(icon) = icon {
+                    if align_item_icons {
+                        ui.row()
+                            .size(ITEM_ICON_EDGE, ITEM_ICON_EDGE)
+                            .min_w(ITEM_ICON_EDGE)
+                            .justify_center()
+                            .items_center()
+                            .children(|ui| {
+                                if let Some(icon) = icon {
+                                    preview_bitmap(ui, icon, ITEM_ICON_EDGE as f32, &row.name);
+                                } else if row.icon.is_some() {
+                                    let (symbol, color, status) = if self.pending.is_some() {
+                                        (IconName::Image, theme.muted_foreground, "正在读取图像")
+                                    } else {
+                                        (IconName::Warning, theme.warning, "图像不可用")
+                                    };
+                                    ui.icon(symbol)
+                                        .size(16)
+                                        .text_color(color)
+                                        .aria_label(format_args!("{}：{status}", row.name))
+                                        .tooltip(status);
+                                }
+                            });
+                    } else if let Some(icon) = icon {
                         let edge = if row.id.is_some() {
-                            32.0
+                            ITEM_ICON_EDGE as f32
                         } else if compact {
                             56.0
                         } else {
@@ -248,7 +278,11 @@ impl Snapshot {
                                 .truncate()
                                 .tooltip(&row.detail);
                         }
-                        if mounted && self.pending.is_none() && row.icon.is_some() && icon.is_none()
+                        if !align_item_icons
+                            && mounted
+                            && self.pending.is_none()
+                            && row.icon.is_some()
+                            && icon.is_none()
                         {
                             ui.text("图像不可用").muted().text_sm();
                         }
@@ -502,5 +536,116 @@ impl GameDataUi {
             }
         });
         action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        core::{
+            game_data::{Icon, VisualRow},
+            media::encode_rgba_png,
+        },
+        ui::ThemeId,
+    };
+    use cpui::{App, Context, Offscreen, TextScale};
+
+    impl App for Snapshot {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.column().w_fill().p(12).gap(6).children(|ui| {
+                self.draw(ui, None, false, true);
+            });
+        }
+    }
+
+    #[test]
+    fn item_rows_keep_their_positions_when_icons_finish_loading() {
+        let output = std::env::var_os("ARAD_FORGE_UI_REVIEW_OUTPUT").map(std::path::PathBuf::from);
+        let view = Arc::new(Visual {
+            title: "训练者套装".into(),
+            rows: ["训练者的长袍", "训练者的手套", "训练者的长靴"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| VisualRow {
+                    id: Some(i as i32 + 1),
+                    name: name.into(),
+                    path: Some(format!("equipment/{i}.equ")),
+                    icon: (i < 2).then(|| Icon {
+                        path: "sprite/item/test.img".into(),
+                        frame: i,
+                    }),
+                    detail: "防具  Lv.30".into(),
+                })
+                .collect(),
+            ..Visual::default()
+        });
+        let bitmap = Bitmap::from_rgba(54, 27, [72, 158, 216, 255].repeat(54 * 27)).unwrap();
+        for (name, theme, width, scale, text_scale) in [
+            ("light", ThemeId::ZedOneLight, 380., 1., 1.),
+            ("dark", ThemeId::ZedOneDark, 270., 1.5, 1.25),
+        ] {
+            let (_tx, rx) = mpsc::channel();
+            let mut app = Snapshot {
+                key: Key::Item("equipment/0.equ".into()),
+                revision: 0,
+                view: Arc::clone(&view),
+                pending: Some(rx),
+                images: Images::default(),
+                expanded: false,
+                media_revision: 0,
+                autoplay: false,
+            };
+            let mut target = Offscreen::new(width, 224., scale).unwrap();
+            let mut ctx = Context::new(theme.cpui_theme(false));
+            ctx.set_text_scale(TextScale::Fixed(text_scale));
+            let mut positions = None;
+            for (state, status) in [
+                ("loading", "训练者的手套：正在读取图像"),
+                ("loaded", "训练者的手套：图像不可用"),
+            ] {
+                ctx.frame(&mut target, &mut app);
+                let tree = ctx.accessibility();
+                let rect = |label: &str| {
+                    tree.nodes
+                        .iter()
+                        .find_map(|(_, node)| {
+                            (node.label() == Some(label) || node.value() == Some(label))
+                                .then(|| node.bounds())
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| panic!("missing {label}"))
+                };
+                let rows = ["1 · 训练者的长袍", "2 · 训练者的手套", "3 · 训练者的长靴"].map(rect);
+                assert!(rows.iter().all(|r| r.x0 == rows[0].x0));
+                assert!(rows.windows(2).all(|r| r[0].y1 < r[1].y0));
+                assert!(rect(status).x1 < rows[1].x0);
+                assert!(rect("查看").x1 <= f64::from(width));
+                if let Some(before) = positions {
+                    assert_eq!(rows, before);
+                    let icon = rect("训练者的长袍");
+                    assert!(icon.x1 < rows[0].x0);
+                    assert_eq!((icon.x1 - icon.x0) / (icon.y1 - icon.y0), 2.0);
+                }
+                positions = Some(rows);
+                if let Some(output) = &output {
+                    std::fs::create_dir_all(output).unwrap();
+                    let shot = target.snapshot();
+                    let rgba: Vec<_> = shot
+                        .pixels
+                        .iter()
+                        .flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8])
+                        .collect();
+                    let png = encode_rgba_png(shot.width, shot.height, &rgba).unwrap();
+                    std::fs::write(
+                        output.join(format!("appearance-rows-{name}-{state}.png")),
+                        png,
+                    )
+                    .unwrap();
+                }
+                app.pending = None;
+                app.images.icons = vec![Some(bitmap.clone()), None, None];
+            }
+        }
     }
 }

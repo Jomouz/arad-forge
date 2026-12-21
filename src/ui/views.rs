@@ -21,6 +21,7 @@ pub(crate) mod media;
 pub(crate) mod palette;
 pub(crate) mod row_icons;
 pub(crate) mod sound;
+mod thumbnail;
 pub(crate) mod toolbar;
 pub(crate) mod tree_ops;
 pub(crate) mod welcome;
