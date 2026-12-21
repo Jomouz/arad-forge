@@ -1,0 +1,66 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clippy:
+    name: Rust Clippy (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Rust stable (MSVC)
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+          build-warnings: ''
+          cache-bin: false
+          cache-on-failure: false
+          cache-save-if: ${{ github.event_name == 'push' }}
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+        continue-on-error: true
+        id: fmt
+      - name: Clippy (all features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+        continue-on-error: true
+        id: all_features
+      - name: Clippy (without GUI)
+        run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+        continue-on-error: true
+        id: no_gui
+      - name: Report Rust checks
+        if: ${{ !cancelled() }}
+        env:
+          FMT: ${{ steps.fmt.outcome }}
+          ALL_FEATURES: ${{ steps.all_features.outcome }}
+          NO_GUI: ${{ steps.no_gui.outcome }}
+        shell: pwsh
+        run: |
+          @"
+          ## Rust checks (Windows x64)
+
+          | Check | Result |
+          | --- | --- |
+          | rustfmt | $env:FMT |
+          | Clippy (all features) | $env:ALL_FEATURES |
+          | Clippy (without GUI) | $env:NO_GUI |
+          "@ >> $env:GITHUB_STEP_SUMMARY
+
+          if ($env:FMT -ne 'success' -or $env:ALL_FEATURES -ne 'success' -or $env:NO_GUI -ne 'success') {
+            throw 'Rust checks did not all pass. See the check summary and step logs.'
+          }

@@ -38,6 +38,8 @@ python tools/check_privacy.py --staged
 
 ## 构建与验收
 
+推送 `v*` 标签会触发 Windows Release。流程构建 Release EXE，对分发副本执行 `upx --brute --no-lzma --compress-icons=0`，再验证压缩完整性、ZIP 内的许可声明和解包后程序的启动。可在 Actions 手动运行同一流程，先下载 ZIP 验收后再打标签。
+
 1. 从审查通过的提交导出源码，在新的临时目录构建。用 `git archive` 导出时会包含全部跟踪文件，先检查快照内容。按[贡献指南](../CONTRIBUTING.md#提交前检查)核对默认和无 GUI 配置。
 2. 在干净的环境运行 `cargo build --locked --release --bin arad-forge`，用 `--version` 和 `--help` 检查版本及入口。检查压缩包清单与最终 EXE 中可见的路径、元数据和字符串。二进制构建使用的编译参数、环境变量和本机工具链配置也可能进入产物。
 3. [生成练习封包](pvf-recovery.md#从零建立并运行实验)，再用最终 EXE 测试编辑、撤销、重做、另存和重开。核对源包、副本和完整性报告，再检查桌面 AI 协助及 [CLI 和 MCP 入口](automation.md#启动后在等什么)。另记需要桌面或音频设备的检查。

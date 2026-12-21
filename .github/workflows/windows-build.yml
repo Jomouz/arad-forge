@@ -1,12 +1,9 @@
-name: Windows Build
+name: Windows Release
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -21,7 +18,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          persist-credentials: false
       - name: Install Rust stable (MSVC)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -37,6 +34,25 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/arad-forge.exe, README.md, LICENSE dist/
           ./tools/package-third-party.ps1
+      - name: Compress release executable with UPX
+        shell: pwsh
+        run: |
+          $version = '5.3.1'
+          $archive = "upx-$version-win64.zip"
+          $download = Join-Path $env:RUNNER_TEMP $archive
+          Invoke-WebRequest -Uri "https://github.com/upx/upx/releases/download/v$version/$archive" -OutFile $download
+          $sha256 = '9ff51d1646153b33e8c595b02a4f042fe76be6e7f0abcb752918373ac1f9af04'
+          if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'UPX archive SHA-256 mismatch'
+          }
+          $upxDir = Join-Path $env:RUNNER_TEMP 'upx'
+          Expand-Archive -LiteralPath $download -DestinationPath $upxDir -Force
+          $upx = Join-Path $upxDir "upx-$version-win64/upx.exe"
+          $exe = './dist/arad-forge.exe'
+          & $upx --brute --no-lzma --compress-icons=0 $exe
+          if ($LASTEXITCODE -ne 0) { throw 'UPX compression failed' }
+          & $upx -t $exe
+          if ($LASTEXITCODE -ne 0) { throw 'UPX integrity check failed' }
       - name: Package GUI
         shell: pwsh
         run: Compress-Archive -Path dist/* -DestinationPath arad-forge-windows-x64.zip -Force
@@ -86,7 +102,7 @@ jobs:
   release:
     name: Publish GUI release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
