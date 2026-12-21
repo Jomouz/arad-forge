@@ -644,20 +644,10 @@ impl Source {
                         deleted_paths,
                     )
                     .map_err(|e| e.message)?;
-                let groups = report.groups;
-                let bad = report.preserved_payload_issues;
-                if bad > 0 {
-                    return Ok(format!(
-                        "NKPI 校验: groups ok={groups}/{groups}, bad={bad}（保留源包已有的条目或字符串引用异常）"
-                    ));
-                }
-                Ok(format!(
-                    "NKPI 校验: groups ok={groups}/{groups}, files ok={}, bad=0",
-                    pack.entries.len()
-                ))
+                Ok(report.summary("NKPI", pack.entries.len()))
             }
             Self::Protected(pack) => {
-                let groups = pack
+                let report = pack
                     .save_diagnosed_with_deleted(
                         output,
                         &progress,
@@ -665,10 +655,7 @@ impl Source {
                         deleted_paths,
                     )
                     .map_err(|e| e.message)?;
-                Ok(format!(
-                    "分段保护 PVF 校验: groups ok={groups}/{groups}, files ok={}, bad=0",
-                    pack.records.len()
-                ))
+                Ok(report.summary("分段保护 PVF", pack.records.len()))
             }
             Self::Npk(_) => Err("当前格式不支持另存为".into()),
         }
@@ -704,7 +691,7 @@ impl Source {
                 .map(|report| report.preserved_payload_issues),
             Self::Protected(pack) => pack
                 .save_diagnosed_with_deleted(path, progress, publish, deleted_paths)
-                .map(|_| 0),
+                .map(|report| report.preserved_payload_issues),
             _ => Err(super::ArchiveSaveError::new(
                 "unsupported",
                 "当前格式不支持另存为",
