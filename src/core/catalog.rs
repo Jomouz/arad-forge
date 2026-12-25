@@ -9,8 +9,8 @@ pub mod summary;
 pub mod tags;
 
 pub use annotations::{
-    AnnotationProfile, FileNoteSource, ImportSummary, LeftConvenienceConfig,
-    RightConvenienceConfig, UserTagRule,
+    AnnotationProfile, FileHover, FileNoteSource, ImportSummary, LeftConvenienceConfig,
+    RightConvenienceConfig, SummaryLanguage, UserTagRule,
 };
 pub use collector::{
     ArchiveTagIndex, extract_tags_from_classic_script, extract_tags_from_nkpi_script,

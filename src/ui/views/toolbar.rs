@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use cpui::{IconName, Shortcut, Style, Theme, Ui};
 
+use crate::core::catalog::{FileHover, SummaryLanguage};
 use crate::core::text::TextEncoding;
 use crate::service::ENCODING_OPTIONS;
 use crate::ui::keymap::Command;
@@ -313,6 +314,20 @@ impl AradForgeApp {
                         .icon(IconName::ListTree)
                         .children(|ui| {
                             let l = &mut self.session.annotations.left;
+                            ui.submenu("文件悬浮卡")
+                                .icon(IconName::MessageSquare)
+                                .children(|ui| {
+                                    for (mode, label) in FileHover::OPTIONS {
+                                        if ui
+                                            .menu_item(label)
+                                            .checked(l.file_hover == mode)
+                                            .clicked()
+                                        {
+                                            l.file_hover = mode;
+                                            conv_changed = true;
+                                        }
+                                    }
+                                });
                             conv_changed |= menu_toggle(
                                 ui,
                                 "显示目录文件数",
@@ -321,7 +336,7 @@ impl AradForgeApp {
                             );
                             conv_changed |= menu_toggle(
                                 ui,
-                                "显示目录注释（基础 + 自定义）",
+                                "显示目录注释（含同名脚本）",
                                 IconName::MessageSquare,
                                 &mut l.show_dir_notes,
                             );
@@ -368,6 +383,41 @@ impl AradForgeApp {
                                 IconName::Bookmark,
                                 &mut r.show_inlay_bookmarks,
                             );
+                            ui.submenu("注释语言")
+                                .icon(IconName::MessageSquare)
+                                .children(|ui| {
+                                    for (language, label) in SummaryLanguage::OPTIONS {
+                                        // The two explicit bilingual actions below include the mode switch.
+                                        if language == SummaryLanguage::Bilingual {
+                                            continue;
+                                        }
+                                        if ui
+                                            .menu_item(label)
+                                            .checked(r.summary_language == language)
+                                            .clicked()
+                                        {
+                                            r.summary_language = language;
+                                            conv_changed = true;
+                                        }
+                                    }
+                                    ui.menu_separator();
+                                    for (korean_first, label) in
+                                        [(false, "双语：中文优先"), (true, "双语：韩文优先")]
+                                    {
+                                        if ui
+                                            .menu_item(label)
+                                            .checked(
+                                                r.summary_language == SummaryLanguage::Bilingual
+                                                    && r.bilingual_korean_first == korean_first,
+                                            )
+                                            .clicked()
+                                        {
+                                            r.summary_language = SummaryLanguage::Bilingual;
+                                            r.bilingual_korean_first = korean_first;
+                                            conv_changed = true;
+                                        }
+                                    }
+                                });
                             conv_changed |= menu_toggle(
                                 ui,
                                 "大纲显示书签摘要",
@@ -480,6 +530,13 @@ impl AradForgeApp {
                         .clicked()
                     {
                         open_studio_tab = Some(0);
+                    }
+                    if ui
+                        .menu_item("显示偏好设置…")
+                        .icon(IconName::Settings)
+                        .clicked()
+                    {
+                        open_studio_tab = Some(2);
                     }
                     if ui
                         .menu_item("指定 ImagePacks2 目录…")

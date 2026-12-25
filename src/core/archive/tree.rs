@@ -266,6 +266,10 @@ impl TreeIndex {
         self.inner.file_path_or_rooted(path)
     }
 
+    pub(crate) fn directory_title_path(&self, dir: &str) -> Option<String> {
+        self.inner.directory_title_path(dir)
+    }
+
     /// Compute sibling cuts only when a visible file requests them, never on
     /// archive load, tree expansion, or while prefix folding is turned off.
     pub fn compact_file_name(&self, path: &str) -> Option<CompactFileName<'_>> {
@@ -293,6 +297,27 @@ impl TreeIndex {
 mod tests {
     use super::*;
     use crate::core::catalog::dict::{CATEGORY_RULES, categorize_path};
+
+    #[test]
+    fn directory_titles_require_one_direct_same_stem_script() {
+        let tree = TreeIndex::build([
+            "/monster/dragon/dragon.mob",
+            "monster/dragon/dragon.ani",
+            "monster/dragon/aaa.mob",
+            "monster/dragon/dragon.other.mob",
+            "a/a.mob",
+            "a/a.skl",
+            "b/nested/b.mob",
+            "b/boss.mob",
+        ]);
+        assert_eq!(
+            tree.directory_title_path("monster/dragon").as_deref(),
+            Some("/monster/dragon/dragon.mob")
+        );
+        for dir in ["a", "b", "monster", "missing", ""] {
+            assert_eq!(tree.directory_title_path(dir), None);
+        }
+    }
 
     #[test]
     fn repeated_prefixes_keep_complete_ids_and_word_boundaries_within_a_directory() {

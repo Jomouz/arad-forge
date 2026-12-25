@@ -832,6 +832,33 @@ fn shop_move_extends_a_fixed_shelf_and_undo_restores_the_original_slots() {
 }
 
 #[test]
+fn skill_detail_preserves_long_descriptions_and_falls_back_on_missing_links() {
+    let long = "详细说明".repeat(180);
+    let full = format!("[name] `Skill`\n[explain] `{long}` `最后一段`\n[basic explain] `摘要`\n");
+    let fallback = "[name] `Skill`\n[explain] `<12::missing>`\n[basic explain] `第一行\\n第二行`\n";
+    let source = Source::Classic(ClassicPack::from_memory_files(
+        b"test".to_vec(),
+        1,
+        CLASSIC_XOR_KEY,
+        TextEncoding::UTF8,
+        &[
+            ("skill/full.skl", full.as_bytes()),
+            ("skill/fallback.skl", fallback.as_bytes()),
+        ],
+    ));
+    for (path, expected) in [
+        ("skill/full.skl", format!("{long}\n最后一段")),
+        ("skill/fallback.skl", "第一行\n第二行".to_owned()),
+    ] {
+        let Detail::Skill(skill) = Document::load(&source, path, View::Skill).unwrap().detail
+        else {
+            panic!("expected skill")
+        };
+        assert_eq!(skill.description, expected);
+    }
+}
+
+#[test]
 fn skill_learning_distinguishes_character_level_from_prerequisite_rank() {
     let index = GameIndex::build(&fixture());
     let kick = &index.skill_info["skill/fighter/kick.skl"].learning;

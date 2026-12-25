@@ -61,6 +61,479 @@ fn tag_filter_badge_restores_the_unfiltered_dictionary() {
 }
 
 #[test]
+fn offscreen_explorer_filename_hit_shows_full_title_without_opening_empty_find() {
+    let mut app = AradForgeApp::with_prefs(UserPrefs::default());
+    let title = "这是用于检查窄侧栏悬停提示是否保留末尾内容的很长的技能名称";
+    let path = "skill/swordman/gorecross.skl";
+    app.load_source_sync(memory_pvf(&[(
+        path,
+        format!("[name]\n`{title}`\n").as_bytes(),
+    )]));
+    app.show_left = true;
+    app.show_right = false;
+    app.left_pane_width = 220.;
+    app.session.search_kind_idx = 2;
+    app.session.search_text = "GoreCross.skl".into();
+    let mut ctx = Context::new(app.current_cpui_theme());
+    let mut target = Offscreen::new(900., 640., 1.).unwrap();
+    ctx.frame(&mut target, &mut app);
+    click(&mut ctx, &mut target, &mut app, "搜索");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.session.search_result.is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        ctx.frame(&mut target, &mut app);
+    }
+    ctx.frame(&mut target, &mut app);
+    point_at(&mut ctx, "gorecross.skl");
+    ctx.frame(&mut target, &mut app);
+    std::thread::sleep(std::time::Duration::from_millis(
+        u64::from(app.session.annotations.left.file_hover_delay_ms) + 50,
+    ));
+    ctx.frame(&mut target, &mut app);
+    assert!(control_bounds(&ctx, title).is_some());
+    assert!(control_bounds(&ctx, path).is_some());
+    click(&mut ctx, &mut target, &mut app, "gorecross.skl");
+    assert_eq!(app.session.selected_path.as_deref(), Some(path));
+    assert!(!app.editor.find.open);
+}
+
+#[test]
+fn offscreen_outline_hover_and_summary_languages_keep_sources() {
+    use arad_forge::core::catalog::{
+        AnnotationProfile, NativeComment, ResolvedTag, SummaryLanguage,
+    };
+    let mut app = AradForgeApp::with_prefs(UserPrefs::default());
+    let path = "skill/sample.skl";
+    app.load_source_sync(memory_pvf(&[(path, b"[level property]\n1\n")]));
+    app.select_file(path);
+    app.show_left = false;
+    app.show_right = true;
+    app.right_tab = 0;
+    let original = "스킬 특성 설명 스킬 레벨에 따라 달라지는 속성을 설정하는 항목입니다";
+    app.session.selected_tags = vec![ResolvedTag {
+        norm: "level property".into(),
+        tag: "[level property]".into(),
+        native_comments: vec![NativeComment {
+            lang: "韩",
+            text: original.into(),
+            count: 1,
+        }],
+        library_comment: Some("[level property] //技能特征\n1 99 //技能级别".into()),
+        prase_comment: None,
+        user_comment: None,
+    }];
+    app.session.annotations.right.outline_note_max_chars = 12;
+    let mut ctx = Context::new(app.current_cpui_theme());
+    let mut target = Offscreen::new(1100., 720., 1.).unwrap();
+    ctx.frame(&mut target, &mut app);
+    let short = arad_forge::core::catalog::clean_bookmark_summary(original, 12).unwrap();
+    assert!(control_bounds(&ctx, original).is_none());
+    point_at(&mut ctx, &short);
+    ctx.frame(&mut target, &mut app);
+    std::thread::sleep(std::time::Duration::from_millis(160));
+    ctx.frame(&mut target, &mut app);
+    let tip = control_bounds(&ctx, original).expect("full outline note");
+    assert!(tip.x0 >= 0. && tip.x1 <= 1100.);
+    app.session.annotations.right.show_outline_tooltips = false;
+    ctx.frame(&mut target, &mut app);
+    assert!(control_bounds(&ctx, original).is_none());
+    ctx.input.pointer = None;
+    app.session.annotations.left.derive_dir_notes = false;
+    for (lang, _) in SummaryLanguage::OPTIONS {
+        app.session.annotations.right.summary_language = lang;
+        let json = app.session.annotations.to_json_string();
+        let loaded = AnnotationProfile::from_json_str(&json).unwrap().0;
+        assert_eq!(loaded.right, app.session.annotations.right);
+        assert_eq!(loaded.left, app.session.annotations.left);
+    }
+    let old = r#"{"convenience":{"right":{"chinese_only_summaries":true}}}"#;
+    let migrated = AnnotationProfile::from_json_str(old).unwrap().0;
+    assert_eq!(migrated.right.summary_language, SummaryLanguage::Chinese);
+    assert_eq!(migrated.left.file_hover_delay_ms, 400);
+    assert!(migrated.right.show_outline_tooltips && migrated.left.derive_dir_notes);
+    app.session.annotations.right.summary_language = SummaryLanguage::Chinese;
+    ctx.frame(&mut target, &mut app);
+    assert!(control_bounds(&ctx, "技能特征").is_some());
+    assert!(control_bounds(&ctx, &short).is_none());
+    let section = &app.editor.outline()[0];
+    let hover = app.session.describe_tag_hover(
+        "[level property]",
+        &section.norm,
+        section.line,
+        &section.col,
+        app.editor.outline(),
+        app.editor.lines(),
+    );
+    assert!(hover.lines.iter().any(|(line, _)| line.contains(original)));
+    assert!(
+        hover
+            .lines
+            .iter()
+            .any(|(line, _)| line.contains("技能级别"))
+    );
+    app.session.annotations.right.summary_language = SummaryLanguage::Korean;
+    assert_eq!(
+        app.session
+            .resolve_tag_summary(&section.norm, usize::MAX)
+            .as_deref(),
+        Some(original)
+    );
+    app.session.annotations.right.summary_language = SummaryLanguage::Bilingual;
+    assert_eq!(
+        app.session
+            .resolve_section_summary(section, app.editor.lines(), usize::MAX)
+            .unwrap(),
+        format!("技能特征 · {original}")
+    );
+    let short_both = app.session.resolve_tag_summary(&section.norm, 12).unwrap();
+    assert!(short_both.starts_with("技能特征 · 스킬"));
+    app.session.annotations.right.bilingual_korean_first = true;
+    assert_eq!(
+        app.session
+            .resolve_tag_summary(&section.norm, usize::MAX)
+            .unwrap(),
+        format!("{original} · 技能特征")
+    );
+    let short_ko = app.session.resolve_tag_summary(&section.norm, 12).unwrap();
+    assert!(short_ko.starts_with("스킬 특성") && short_ko.contains(" · 技能"));
+    let json = app.session.annotations.to_json_string();
+    assert!(
+        AnnotationProfile::from_json_str(&json)
+            .unwrap()
+            .0
+            .right
+            .bilingual_korean_first
+    );
+    app.session.selected_tags[0].library_comment = None;
+    assert_eq!(
+        app.session
+            .resolve_tag_summary(&section.norm, usize::MAX)
+            .as_deref(),
+        Some(original)
+    );
+    app.session.annotations.right.summary_language = SummaryLanguage::Chinese;
+    assert_eq!(
+        app.session
+            .resolve_section_summary(section, app.editor.lines(), 36),
+        None
+    );
+    app.session.selected_tags[0].user_comment = Some("自定义技能说明".into());
+    assert_eq!(
+        app.session
+            .resolve_section_summary(section, app.editor.lines(), 36)
+            .as_deref(),
+        Some("自定义技能说明")
+    );
+}
+
+#[test]
+fn offscreen_tree_aligns_sibling_files_and_directories_at_each_depth() {
+    let mut app = AradForgeApp::with_prefs(UserPrefs::default());
+    app.load_source_sync(memory_pvf(&[
+        ("equipment/character/armor/item.equ", b"item"),
+        ("equipment/character/index.lst", b"index"),
+        ("equipment/price.tbl", b"price"),
+        ("root.str", b"root"),
+    ]));
+    app.session
+        .expanded
+        .extend(["equipment".into(), "equipment/character".into()]);
+    app.session.rebuild_tree_rows();
+    let mut ctx = Context::new(app.current_cpui_theme());
+    for (width, scale) in [(200., 1.), (320., 1.5)] {
+        app.left_pane_width = width;
+        let mut target = Offscreen::new(1200., 720., scale).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        let x = |name| {
+            control_bounds(&ctx, name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .x0
+        };
+        for (folder, file) in [
+            ("equipment", "root.str"),
+            ("character", "price.tbl"),
+            ("armor", "index.lst"),
+        ] {
+            assert!(
+                (x(folder) - x(file)).abs() <= 1.,
+                "{folder}: {} vs {file}: {}",
+                x(folder),
+                x(file)
+            );
+        }
+        assert!(x("character") >= x("equipment") + 11.);
+        assert!(x("armor") >= x("character") + 11.);
+    }
+}
+
+#[test]
+fn offscreen_tree_and_search_keep_fallback_names_and_skill_descriptions_without_packs() {
+    let mut app = AradForgeApp::with_prefs(UserPrefs::default());
+    app.left_pane_width = 210.;
+    app.session.annotations.left.file_hover_delay_ms = 100;
+    app.load_source_sync(memory_pvf(&[
+        (
+            "monster/long_monster_filename.mob",
+            "[name2]\n`雪山守卫队长`\n".as_bytes(),
+        ),
+        (
+            "skill/long_skill_filename.skl",
+            "[name2]\n`寒冰斩`\n[basic explain]\n`斩击前方敌人。\\n附加冰属性攻击。`\n".as_bytes(),
+        ),
+    ]));
+    app.session
+        .expanded
+        .extend(["monster".into(), "skill".into()]);
+    app.session.rebuild_tree_rows();
+    let mut ctx = Context::new(app.current_cpui_theme());
+    let mut target = Offscreen::new(1000., 700., 1.5).unwrap();
+    for search in [false, true] {
+        ctx.input.pointer = None;
+        if search {
+            app.session.search_kind_idx = 3;
+            app.session.search_text = "long_".into();
+            ctx.frame(&mut target, &mut app);
+            click(&mut ctx, &mut target, &mut app, "搜索");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            ctx.frame(&mut target, &mut app);
+            if (!search || app.session.search_result.is_some())
+                && control_bounds(&ctx, "— 雪山守卫队长").is_some()
+                && control_bounds(&ctx, "— 寒冰斩").is_some()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing secondary names: search={search}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        use arad_forge::core::catalog::FileHover;
+        for mode in [FileHover::Detailed, FileHover::Basic, FileHover::Off] {
+            app.session.annotations.left.file_hover = mode;
+            point_at(&mut ctx, "long_skill_filename.skl");
+            ctx.frame(&mut target, &mut app);
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(
+                control_bounds(&ctx, "斩击前方敌人。\n附加冰属性攻击。").is_some(),
+                mode == FileHover::Detailed,
+                "description: {mode:?} search={search}"
+            );
+            assert_eq!(
+                control_bounds(&ctx, "skill/long_skill_filename.skl").is_some(),
+                mode != FileHover::Off,
+                "path: {mode:?} search={search}"
+            );
+            assert!(control_bounds(&ctx, "— 寒冰斩").is_some());
+        }
+        app.session.annotations.left.file_hover = FileHover::Detailed;
+    }
+}
+
+#[test]
+fn offscreen_pinned_skill_uses_the_rooted_archive_path_for_preview_and_open() {
+    let mut app = AradForgeApp::with_prefs(UserPrefs::default());
+    let path = "/skill/special.skl";
+    app.load_source_sync(memory_pvf(&[(
+        path,
+        b"[name]\n`Special`\n[explain]\n`Pinned explanation`\n",
+    )]));
+    app.session.expanded.clear();
+    app.session.rebuild_tree_rows();
+    app.session.annotations.left.file_hover_delay_ms = 100;
+    app.session.annotations.toggle_pin(path);
+    assert_eq!(
+        app.session.annotations.left.pinned_paths,
+        ["skill/special.skl"]
+    );
+    let mut ctx = Context::new(app.current_cpui_theme());
+    let mut target = Offscreen::new(1100., 720., 1.).unwrap();
+    ctx.frame(&mut target, &mut app);
+    point_at(&mut ctx, "special.skl");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        ctx.frame(&mut target, &mut app);
+        if control_bounds(&ctx, "Pinned explanation").is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing pinned skill preview"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(control_bounds(&ctx, path).is_some());
+    click(&mut ctx, &mut target, &mut app, "special.skl");
+    assert_eq!(app.session.selected_path.as_deref(), Some(path));
+}
+
+#[test]
+fn offscreen_directory_titles_follow_file_notes_without_image_packs() {
+    let mut app = AradForgeApp::with_prefs(UserPrefs::default());
+    let dir = "monster/babydragon";
+    let path = "monster/babydragon/babydragon.mob";
+    app.load_source_sync(memory_pvf(&[(path, "[name]\n`弗利特`\n".as_bytes())]));
+    app.show_left = true;
+    app.session.expanded.insert("monster".into());
+    app.session.expanded.remove(dir);
+    app.session.rebuild_tree_rows();
+    let mut ctx = Context::new(app.current_cpui_theme());
+    let mut target = Offscreen::new(1100., 720., 1.).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        ctx.frame(&mut target, &mut app);
+        if control_bounds(&ctx, "— 弗利特").is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing derived directory title"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    assert!(control_bounds(&ctx, "babydragon.mob").is_none());
+    app.session.annotations.set_file_note(path, "文件备注");
+    ctx.frame(&mut target, &mut app);
+    assert!(control_bounds(&ctx, "— 文件备注").is_some());
+    app.session.annotations.left.derive_dir_notes = false;
+    ctx.frame(&mut target, &mut app);
+    assert!(control_bounds(&ctx, "— 文件备注").is_none());
+    app.session.annotations.set_dir_note(dir, "目录备注");
+    ctx.frame(&mut target, &mut app);
+    assert!(control_bounds(&ctx, "— 目录备注").is_some());
+    app.session.annotations.left.derive_dir_notes = true;
+    app.session.set_dir_note(r"Monster\BabyDragon", "").unwrap();
+    assert!(app.session.annotations.has_dir_override(dir));
+    ctx.frame(&mut target, &mut app);
+    assert!(control_bounds(&ctx, "— 文件备注").is_none());
+    app.session.reset_dir_note_to_default(dir).unwrap();
+    ctx.frame(&mut target, &mut app);
+    assert!(control_bounds(&ctx, "— 文件备注").is_some());
+    app.session.annotations.left.show_dir_notes = false;
+    ctx.frame(&mut target, &mut app);
+    assert!(control_bounds(&ctx, "— 文件备注").is_none());
+}
+
+#[test]
+fn offscreen_annotation_controls_hide_without_deleting_directory_notes() {
+    let mut app = AradForgeApp::with_prefs(UserPrefs::default());
+    app.load_source_sync(memory_pvf(&[("a/item.etc", b"sample")]));
+    app.session.annotations.set_dir_note("a", "手工备注");
+    let mut ctx = Context::new(app.current_cpui_theme());
+    ctx.set_keymap(arad_forge::ui::default_keymap());
+    let mut target = Offscreen::new(1280., 860., 1.).unwrap();
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_shortcut(Shortcut::parse("ctrl-,").unwrap());
+    for _ in 0..6 {
+        ctx.frame(&mut target, &mut app);
+    }
+    click(&mut ctx, &mut target, &mut app, "文件树与备注");
+    ctx.frame(&mut target, &mut app);
+    use arad_forge::core::catalog::{AnnotationProfile, FileHover, SummaryLanguage};
+    for (label, expected) in [
+        ("关闭悬浮卡", FileHover::Off),
+        ("仅基本信息", FileHover::Basic),
+        ("含技能说明", FileHover::Detailed),
+    ] {
+        click(&mut ctx, &mut target, &mut app, label);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.session.annotations.left.file_hover, expected);
+        assert!(app.session.annotations.left.show_file_notes);
+        assert_eq!(
+            AnnotationProfile::from_json_str(&app.session.annotations.to_json_string())
+                .unwrap()
+                .0
+                .left
+                .file_hover,
+            expected
+        );
+    }
+    app.session.annotations.left.file_hover_delay_ms = 650;
+    let loaded = AnnotationProfile::from_json_str(&app.session.annotations.to_json_string())
+        .unwrap()
+        .0;
+    assert_eq!(loaded.left.file_hover_delay_ms, 650);
+    click(&mut ctx, &mut target, &mut app, "隐藏目录备注");
+    assert_eq!(app.session.resolve_tree_dir_note("a"), None);
+    ctx.frame(&mut target, &mut app);
+    click(&mut ctx, &mut target, &mut app, "显示目录备注");
+    assert_eq!(app.session.resolve_tree_dir_note("a"), Some("手工备注"));
+    click(
+        &mut ctx,
+        &mut target,
+        &mut app,
+        "用同名脚本的文件备注补全空白目录备注",
+    );
+    assert!(!app.session.annotations.left.derive_dir_notes);
+    click(&mut ctx, &mut target, &mut app, "编辑器与大纲");
+    ctx.frame(&mut target, &mut app);
+    // The priority can be chosen even before enabling the bilingual mode.
+    click(&mut ctx, &mut target, &mut app, "韩文优先");
+    assert!(app.session.annotations.right.bilingual_korean_first);
+    assert_eq!(
+        app.session.annotations.right.summary_language,
+        SummaryLanguage::Auto
+    );
+    for (label, expected) in [
+        ("仅中文", SummaryLanguage::Chinese),
+        ("仅韩文", SummaryLanguage::Korean),
+        ("中韩双语", SummaryLanguage::Bilingual),
+        ("自动", SummaryLanguage::Auto),
+    ] {
+        click(&mut ctx, &mut target, &mut app, label);
+        assert_eq!(app.session.annotations.right.summary_language, expected);
+        if expected == SummaryLanguage::Bilingual {
+            ctx.frame(&mut target, &mut app);
+            assert!(app.session.annotations.right.bilingual_korean_first);
+            click(&mut ctx, &mut target, &mut app, "中文优先");
+            assert!(!app.session.annotations.right.bilingual_korean_first);
+        }
+    }
+    click(
+        &mut ctx,
+        &mut target,
+        &mut app,
+        "悬停大纲行时显示完整节名和摘要",
+    );
+    assert!(!app.session.annotations.right.show_outline_tooltips);
+    assert!(app.session.annotations.right.show_hover_cards);
+}
+
+#[test]
+fn offscreen_tag_hover_uses_the_original_comment_not_the_summary() {
+    let mut app = AradForgeApp::with_prefs(UserPrefs::default());
+    app.load_source_sync(memory_pvf(&[("sample.etc", b"sample")]));
+    let comment = "标签的完整注释应当保留超出单行摘要长度的内容，包括末尾的文字";
+    app.session.tag_index.present_tags = vec!["custom tag".into()];
+    app.session
+        .tag_store
+        .sync_user_rules(&[arad_forge::core::catalog::UserTagRule::normalized(
+            "custom tag",
+            "*",
+            None,
+            comment,
+        )
+        .unwrap()]);
+    app.left_mode = 1;
+    let mut ctx = Context::new(app.current_cpui_theme());
+    let mut target = Offscreen::new(1100., 760., 1.).unwrap();
+    ctx.frame(&mut target, &mut app);
+    assert!(control_bounds(&ctx, comment).is_none());
+    point_at(&mut ctx, "[custom tag]");
+    ctx.frame(&mut target, &mut app);
+    std::thread::sleep(std::time::Duration::from_millis(130));
+    ctx.frame(&mut target, &mut app);
+    let tip = control_bounds(&ctx, comment).expect("full tag comment");
+    assert!(tip.x0 > 0. && tip.x1 < 1100.);
+}
+
+#[test]
 fn offscreen_archive_search_opens_find_and_closing_clears_matches() {
     use arad_forge::core::script::buffer::Pos;
 
@@ -95,7 +568,9 @@ fn offscreen_archive_search_opens_find_and_closing_clears_matches() {
     app.session.search_kind_idx = 3;
     point_at(&mut ctx, "search.etc");
     ctx.frame(&mut target, &mut app);
-    std::thread::sleep(std::time::Duration::from_millis(130));
+    std::thread::sleep(std::time::Duration::from_millis(
+        u64::from(app.session.annotations.left.file_hover_delay_ms) + 50,
+    ));
     ctx.frame(&mut target, &mut app);
     let stale_row = control_bounds(&ctx, "search.etc").unwrap();
     assert_eq!(
@@ -1103,7 +1578,9 @@ fn offscreen_tree_preserves_compact_names_and_file_identity_while_resizing() {
     assert!(control_bounds(&ctx, "collection_outfit_000120012.equ").is_some());
     point_at(&mut ctx, "collection_outfit_000120012.equ");
     ctx.frame(&mut target, &mut app);
-    std::thread::sleep(std::time::Duration::from_millis(130));
+    std::thread::sleep(std::time::Duration::from_millis(
+        u64::from(app.session.annotations.left.file_hover_delay_ms) + 50,
+    ));
     ctx.frame(&mut target, &mut app);
     let tip = control_bounds(&ctx, &paths[1]).expect("full path on hover");
     assert!(
