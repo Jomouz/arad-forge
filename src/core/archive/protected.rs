@@ -952,6 +952,12 @@ impl ProtectedArchive {
         )
     }
 
+    pub(crate) fn restore_string_budget(&self) {
+        if let Some(links) = self.string_links.get() {
+            links.restore_interactive_budget();
+        }
+    }
+
     pub(crate) fn trim_transient_caches(&self) {
         if let Some(links) = self.string_links.get() {
             links.trim_lru();
@@ -2691,8 +2697,7 @@ impl ProtectedArchive {
                 }
             });
         }
-        let bulk_names = scope.path_prefix.is_none()
-            || by_group.iter().map(Vec::len).sum::<usize>() + new_bucket.len() >= 4096;
+        let bulk_names = by_group.iter().map(Vec::len).sum::<usize>() + new_bucket.len() >= 4096;
         let mut non_empty_groups: Vec<usize> = by_group
             .iter()
             .enumerate()

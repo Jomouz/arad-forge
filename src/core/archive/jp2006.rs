@@ -1523,6 +1523,20 @@ impl LegacyArchive {
                         let path = &e.path_lower;
                         let size = self.current_entry_size(e);
                         let named = is_named_script_ext(path);
+                        if req.kind == SearchKind::Name {
+                            let name = if named && (1..=MAX_PLAIN_TEXT_BYTES).contains(&size) {
+                                self.name_from_bytes(path, &self.read_data(e))
+                            } else {
+                                None
+                            };
+                            return scope.matches_name(&matcher, path, name.as_deref()).then(
+                                || SearchHit {
+                                    path: path.clone(),
+                                    name,
+                                    size,
+                                },
+                            );
+                        }
                         if size == 0
                             || number.is_some()
                                 && (size > MAX_PLAIN_TEXT_BYTES || path.ends_with(".str"))
@@ -1533,8 +1547,6 @@ impl LegacyArchive {
                                         .tag()
                                         .is_none()
                                         && path.ends_with(".nut")))
-                            || req.kind == SearchKind::Name
-                                && (!named || size > MAX_PLAIN_TEXT_BYTES)
                         {
                             return None;
                         }
@@ -1551,12 +1563,6 @@ impl LegacyArchive {
                                 return None;
                             }
                             named.then(|| self.name_from_bytes(path, &data)).flatten()
-                        } else if req.kind == SearchKind::Name {
-                            let name = self.name_from_bytes(path, &data)?;
-                            if !matcher.matches(&name) {
-                                return None;
-                            }
-                            Some(name)
                         } else {
                             if !is_text_like_ext(path) && !looks_like_plain_text(&data) {
                                 return None;

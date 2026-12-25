@@ -31,6 +31,89 @@ fn query(kind: SearchKind, keyword: &str) -> SearchRequest {
 }
 
 #[test]
+fn cancelled_classic_path_search_does_not_return_matches() {
+    let src = source(&[("equipment/item.equ", b"[name] `item`")]);
+    let request = [query(SearchKind::Path, "equipment/")];
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let result = src.search_layers_with_cancel(&request, &[], &cancelled);
+    assert!(result.hits.is_empty());
+    assert_eq!(src.search_layers(&request, &[]).hits.len(), 1);
+}
+
+#[test]
+fn explorer_title_fallback_matches_the_tree_and_respects_primary_names() {
+    let mut table = StringTable::new(TextEncoding::UTF8);
+    let secondary = compile(&mut table, "#PVF_File\n[name2]\n`Secondary`\n").unwrap();
+    let both = compile(
+        &mut table,
+        "#PVF_File\n[name2]\n`Secondary`\n[name]\n`Primary`\n",
+    )
+    .unwrap();
+    let src = source(&[
+        ("a.mob", b"[name2]\n`Secondary`\n"),
+        ("b.mob", &secondary),
+        ("c.skl", &both),
+        ("d.map", &secondary),
+        ("stringtable.bin", &table.create_string_table()),
+    ]);
+    let found = src.search_layers(&[query(SearchKind::Name, "Secondary")], &[]);
+    assert_eq!(
+        found
+            .hits
+            .iter()
+            .map(|h| h.path.as_str())
+            .collect::<Vec<_>>(),
+        ["a.mob", "b.mob"]
+    );
+    assert_eq!(src.script_name("c.skl").as_deref(), Some("Primary"));
+    assert!(
+        src.search_layers(&[query(SearchKind::Name, ".mob")], &["Secondary".into()])
+            .hits
+            .is_empty()
+    );
+}
+
+#[test]
+fn explorer_names_match_titles_and_leaf_names_once_without_widening_api_queries() {
+    use crate::core::archive::jp2006::synthetic_script_pack_bytes;
+    use crate::core::text::EncodingChoice;
+
+    let files: &[(&str, &[u8])] = &[
+        ("skill/gorecross.skl", "[name]\n`十字斩`\n".as_bytes()),
+        (
+            "skill/cancelgorecross.skl",
+            "[name]\n`强制 十字斩`\n".as_bytes(),
+        ),
+        ("gorecross.skl/other.skl", b"[name]\n`other`\n"),
+        ("other/both.skl", b"[name]\n`both.skl`\n"),
+        ("gorecross.bin", b"\x00\xff"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.pvf");
+    std::fs::write(&path, synthetic_script_pack_bytes(files, 0)).unwrap();
+    let legacy = Source::open(&path, EncodingChoice::Fixed(TextEncoding::UTF8)).unwrap();
+    for src in [source(files), legacy] {
+        let by_name = query(SearchKind::Name, "GoreCross.skl");
+        assert!(src.search(&by_name).hits.is_empty());
+        let hits = src.search_layers(std::slice::from_ref(&by_name), &[]).hits;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].name.as_deref(), Some("强制 十字斩"));
+        assert_eq!(hits[1].name.as_deref(), Some("十字斩"));
+        let search = |kind, text| src.search_layers(&[query(kind, text)], &[]).hits;
+        assert_eq!(search(SearchKind::Name, "十字斩").len(), 2);
+        assert_eq!(search(SearchKind::Name, "both.skl").len(), 1);
+        assert_eq!(search(SearchKind::Name, "GoreCross").len(), 3);
+        assert_eq!(search(SearchKind::Path, "GoreCross.skl").len(), 3);
+        let filtered = src.search_layers(
+            &[query(SearchKind::Path, "skill/"), by_name],
+            &["强制".into()],
+        );
+        assert_eq!(filtered.hits.len(), 1);
+        assert_eq!(filtered.hits[0].path, "skill/gorecross.skl");
+    }
+}
+
+#[test]
 fn explorer_intersects_complete_sets_and_matches_only_real_tags() {
     let paths: Vec<_> = (0..2100).map(|i| format!("equipment/{i:04}.equ")).collect();
     let mut files: Vec<_> = paths
@@ -501,6 +584,21 @@ fn measure_explorer_workloads() {
     let tag = query(SearchKind::Script, "[HP MAX]");
     let broad = query(SearchKind::Path, "equipment/");
     for (case, layers, exclude) in [
+        (
+            "filename",
+            vec![query(SearchKind::Name, "GoreCross.skl")],
+            vec![],
+        ),
+        (
+            "display_name",
+            vec![query(SearchKind::Name, "十字斩")],
+            vec![],
+        ),
+        (
+            "path",
+            vec![query(SearchKind::Path, "GoreCross.skl")],
+            vec![],
+        ),
         ("tag", vec![tag.clone(), path.clone()], vec![]),
         (
             "and",

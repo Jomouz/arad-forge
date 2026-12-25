@@ -1481,10 +1481,9 @@ fn product_card(
             remaining -= if ch.is_ascii() { 8.0 } else { 14.0 };
             (remaining < 0.0).then_some(at)
         })
-        .map_or_else(
-            || std::borrow::Cow::Borrowed(title),
-            |end| format!("{}…", &title[..end]).into(),
-        );
+        .map_or(std::borrow::Cow::Borrowed(title), |end| {
+            format!("{}…", &title[..end]).into()
+        });
     let button = ui.button(title).w_fill();
     let button = if active {
         button.primary()

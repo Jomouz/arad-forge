@@ -9,6 +9,23 @@ use crate::core::script::syntax::{TokenKind, parse_string_link, tokenize_line};
 use crate::core::text::encoding::TextEncoding;
 use crate::core::text::mixed::{GBK_MARKER_STR, TextCodec, decode_text_prefix};
 
+/// Only these script types use `[name2]` as an alternate display title.
+pub(super) fn supports_alternate_title(path: &str) -> bool {
+    matches!(
+        path.rsplit_once('.'),
+        Some((_, "mob" | "skl" | "equ" | "stk"))
+    )
+}
+
+/// Solid archives also store maps and some named scripts as UTF-16 text (type 3).
+pub(super) fn solid_has_title(path: &str, data_type: Option<i32>) -> bool {
+    match data_type {
+        Some(2 | 4) => false,
+        Some(3) => path.ends_with(".map") || supports_alternate_title(path),
+        _ => true,
+    }
+}
+
 /// Extracts `[name]` from a Classic `0xB0 0xD0` binary script slice.
 pub fn extract_classic_binary_name(
     data: &[u8],
@@ -32,7 +49,15 @@ pub(super) fn extract_classic_binary_name_at(
         .ends_with(".map")
         .then(|| strtable.get_index("[map name]").map(|id| id as i32))
         .flatten();
-    if name_label.is_none() && map_label.is_none() {
+    let alternate = supports_alternate_title(path)
+        .then(|| strtable.get_index("[name2]").map(|id| id as i32))
+        .flatten();
+    let (preferred, secondary) = if map_label.is_some() {
+        (map_label, name_label)
+    } else {
+        (name_label, alternate)
+    };
+    if preferred.is_none() && secondary.is_none() {
         return None;
     }
     let mut fallback = None;
@@ -45,7 +70,7 @@ pub(super) fn extract_classic_binary_name_at(
         }
         if data[i] == 5 {
             let tag = Some(read_i32_le(data, i + 1));
-            if tag != map_label && (tag != name_label || fallback.is_some()) {
+            if tag != preferred && (tag != secondary || fallback.is_some()) {
                 i += 5;
                 continue;
             }
@@ -63,7 +88,7 @@ pub(super) fn extract_classic_binary_name_at(
                 None
             };
             if let Some(name) = name {
-                if tag == map_label || map_label.is_none() {
+                if tag == preferred || preferred.is_none() {
                     return Some(name);
                 }
                 fallback = Some(name);
@@ -127,6 +152,7 @@ pub(super) fn extract_text_script_name(
 
     let text = text.trim_start_matches('\u{feff}');
     let map = path.ends_with(".map");
+    let allow_alternate = supports_alternate_title(path);
     let mut field = None;
     let mut name = None;
     let mut alternate = None;
@@ -150,9 +176,7 @@ pub(super) fn extract_text_script_name(
                         Some(NameTag::MapName)
                     } else if tag.eq_ignore_ascii_case("name") || tag == "이름" {
                         Some(NameTag::Name)
-                    } else if (path.ends_with(".skl")
-                        || path.ends_with(".equ")
-                        || path.ends_with(".stk"))
+                    } else if allow_alternate
                         && (tag.eq_ignore_ascii_case("name2") || tag == "영문 이름")
                     {
                         Some(NameTag::Alternate)
