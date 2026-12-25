@@ -61,6 +61,8 @@ type NameFilter<'a> = &'a (dyn Fn(&str, Option<&str>) -> bool + Sync);
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SearchScope<'a> {
     pub unpaged: bool,
+    /// Explorer “名称” includes the leaf, unlike the script-name API.
+    pub include_filename: bool,
     pub started: Option<Instant>,
     pub classic_rows: Option<&'a [usize]>,
     pub offset: usize,
@@ -71,6 +73,17 @@ pub(crate) struct SearchScope<'a> {
 }
 
 impl SearchScope<'_> {
+    pub(super) fn matches_name(
+        &self,
+        matcher: &KeywordMatcher,
+        path: &str,
+        name: Option<&str>,
+    ) -> bool {
+        name.is_some_and(|name| matcher.matches(name))
+            || self.include_filename
+                && matcher.matches(path.rsplit(['/', '\\']).next().unwrap_or(path))
+    }
+
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -1091,7 +1104,11 @@ fn finalize_hits(
     matched_strings: usize,
     scope: SearchScope<'_>,
 ) -> SearchOutcome {
-    hits.sort_by(|a, b| a.path.cmp(&b.path));
+    if scope.is_cancelled() {
+        hits.clear();
+    } else {
+        hits.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     scope.page(hits.into_iter(), limit, timed_out, started, matched_strings)
 }
 
@@ -1386,24 +1403,24 @@ pub(crate) fn search_classic_scoped(
                     if !scope.accepts_path(&key) {
                         return None;
                     }
-                    if !pack.is_file_script(idx)
-                        && (f.data_len == 0
-                            || f.data_len > MAX_PLAIN_TEXT_BYTES
-                            || !is_named_script_ext(&key))
+                    let name = if pack.is_file_script(idx)
+                        || (f.data_len > 0
+                            && f.data_len <= MAX_PLAIN_TEXT_BYTES
+                            && is_named_script_ext(&key))
                     {
-                        return None;
-                    }
-                    pack.with_file_data(idx, scratch, |data| {
-                        let nm = pack.get_name_from_script(&key, data)?;
-                        if !matcher.matches(&nm) {
-                            return None;
-                        }
-                        Some(SearchHit {
+                        pack.with_file_data(idx, scratch, |data| {
+                            pack.get_name_from_script(&key, data)
+                        })
+                    } else {
+                        None
+                    };
+                    scope
+                        .matches_name(&matcher, &key, name.as_deref())
+                        .then(|| SearchHit {
                             path: key.into_owned(),
-                            name: Some(nm),
+                            name,
                             size: f.data_len,
                         })
-                    })
                 })
                 .flatten()
                 .collect();
@@ -1412,6 +1429,7 @@ pub(crate) fn search_classic_scoped(
         SearchKind::Path => {
             let path_matcher = KeywordMatcher::new(keyword, start_match, use_like);
             let mut matches: Vec<_> = rows()
+                .take_any_while(|_| !scope.is_cancelled())
                 .filter_map(|idx| {
                     let key = pack.files[idx].lookup_key();
                     (path_matcher.matches(&key) && scope.accepts_path(&key))
@@ -1421,6 +1439,7 @@ pub(crate) fn search_classic_scoped(
             if scope.unpaged {
                 let hits = matches
                     .into_par_iter()
+                    .take_any_while(|_| !scope.is_cancelled())
                     .map_init(Vec::new, |scratch, (path, idx)| {
                         let size = pack.files[idx].data_len;
                         let name = if size != 0
@@ -1547,8 +1566,13 @@ where
             // unnamed files and edited entries need no group inflation at all.
             let body = std::cell::OnceCell::new();
             let mut local = Vec::new();
-            for item in items {
-                if scope.is_cancelled() {
+            for (index, item) in items.into_iter().enumerate() {
+                if scope.is_cancelled() || timed_out.load(Ordering::Relaxed) {
+                    break;
+                }
+                // A single large solid group can outlive the whole search budget.
+                if index.is_multiple_of(256) && t0.elapsed() > DEFAULT_BUDGET {
+                    timed_out.store(true, Ordering::Relaxed);
                     break;
                 }
                 if path_matcher
@@ -1558,7 +1582,7 @@ where
                 {
                     continue;
                 }
-                if kind != SearchKind::Path {
+                if !matches!(kind, SearchKind::Path | SearchKind::Name) {
                     if matches!(item.data_type, Some(2 | 4)) {
                         continue;
                     }
@@ -1571,8 +1595,12 @@ where
                         continue;
                     }
                 }
-                let need_name = scope.needs_solid_names() && is_named_script_ext(&item.path);
-                let data = if kind == SearchKind::Path && !need_name {
+                let need_name = (kind == SearchKind::Name
+                    || scope.needs_solid_names() && is_named_script_ext(&item.path))
+                    && item.size != 0
+                    && super::script_name::solid_has_title(&item.path, item.data_type)
+                    && (item.data_type != Some(3) || item.size <= MAX_PLAIN_TEXT_BYTES);
+                let data = if matches!(kind, SearchKind::Path | SearchKind::Name) && !need_name {
                     &[][..]
                 } else if let Some(bytes) = item.edited {
                     bytes
@@ -1589,19 +1617,23 @@ where
                     };
                     bytes
                 };
-                let name = if kind == SearchKind::Path {
-                    need_name
+                let name = if matches!(kind, SearchKind::Path | SearchKind::Name) {
+                    // Even filename hits need the title for exclusions. Only the
+                    // explorer opts into leaf matching; the API searches titles.
+                    let name = need_name
                         .then(|| entry_name(&item.path, data, item.data_type))
-                        .flatten()
-                } else {
-                    if data.is_empty() || matches!(item.data_type, Some(2 | 4)) {
+                        .flatten();
+                    if kind == SearchKind::Name
+                        && !scope.matches_name(&matcher, &item.path, name.as_deref())
+                    {
                         continue;
                     }
-                    let matched = if kind == SearchKind::Name && item.path.ends_with(".map") {
-                        entry_name(&item.path, data, item.data_type)
-                            .filter(|name| matcher.matches(name))
-                            .map(Some)
-                    } else if item.data_type == Some(3) {
+                    name
+                } else {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    let matched = if item.data_type == Some(3) {
                         if kind == SearchKind::Script
                             && (script_query.tag().is_none() || !item.path.ends_with(".nut"))
                         {
@@ -1768,6 +1800,75 @@ mod tests {
         let matches = |n| plain_bytes_match_number("a.equ", &bytes, n, codec);
         assert!(matches(120));
         assert!(!matches(12) && !matches(1200));
+    }
+
+    #[test]
+    fn solid_explorer_names_keep_titles_and_skip_unnamed_payloads() {
+        let req = super::super::source::SearchRequest {
+            kind: SearchKind::Name,
+            keyword: "Blade".into(),
+            start_match: false,
+            use_like: false,
+            max: 1,
+        };
+        let out = search_nkpi_groups(
+            &req,
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+            &[0, 1],
+            |&g| {
+                let item = |path: &str, data_type| SolidEntryRef {
+                    path: path.to_owned(),
+                    offset: 0,
+                    size: 1,
+                    edited: None,
+                    data_type,
+                };
+                (
+                    g,
+                    if g == 0 {
+                        vec![
+                            item("a/blade.skl", None),
+                            item("a/other.skl", Some(1)),
+                            item("a/utf16.mob", Some(3)),
+                        ]
+                    } else {
+                        vec![
+                            item("a/blade.bin", Some(2)),
+                            item("blade/other.bin", Some(4)),
+                            item("blade/other.str", Some(3)),
+                        ]
+                    },
+                )
+            },
+            |g| {
+                assert_eq!(g, 0);
+                Some(vec![0])
+            },
+            |_| unreachable!(),
+            None,
+            |path, _, _| {
+                Some(
+                    if path == "a/blade.skl" {
+                        "剑"
+                    } else {
+                        "Blade"
+                    }
+                    .into(),
+                )
+            },
+            SearchScope {
+                unpaged: true,
+                include_filename: true,
+                ..Default::default()
+            },
+        );
+        assert!(!out.truncated);
+        assert_eq!(out.hits.len(), 4);
+        assert_eq!(out.hits[3].path, "a/utf16.mob");
+        assert_eq!(out.hits[0].name, None);
+        assert_eq!(out.hits[1].name.as_deref(), Some("剑"));
+        assert_eq!(out.hits[2].name.as_deref(), Some("Blade"));
     }
 
     #[test]

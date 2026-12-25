@@ -665,6 +665,59 @@ struct LazyStrCache {
     total_bytes: usize,
 }
 
+impl LazyStrCache {
+    fn evict_to_budget(&mut self, budget: usize, keep: Option<&str>) {
+        if self.total_bytes <= budget || self.tables.len() <= LAZY_STR_MIN_RESIDENT {
+            return;
+        }
+        // An interactive insert typically needs just one victim. Avoid building
+        // a heap for that case, and never evict the table we just loaded.
+        if let Some(keep) = keep {
+            let oldest = self
+                .tables
+                .iter()
+                .filter(|(k, _)| k.as_ref() != keep)
+                .min_by_key(|(_, table)| table.last_tick.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone());
+            if let Some(key) = oldest
+                && let Some(table) = self.tables.remove(&key)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(table.bytes);
+            }
+            if self.total_bytes <= budget || self.tables.len() <= LAZY_STR_MIN_RESIDENT {
+                return;
+            }
+        }
+        // A search can leave hundreds of tables above the interactive budget.
+        // Heapify once rather than rescanning the entire cache for each eviction.
+        let candidates: Vec<_> = self
+            .tables
+            .iter()
+            .filter(|(key, _)| Some(key.as_ref()) != keep)
+            .map(|(key, table)| {
+                (
+                    std::cmp::Reverse(table.last_tick.load(Ordering::Relaxed)),
+                    key.as_ref(),
+                    table.bytes,
+                )
+            })
+            .collect();
+        let mut oldest = std::collections::BinaryHeap::from(candidates);
+        let mut victims = Vec::new();
+        while self.total_bytes > budget && self.tables.len() - victims.len() > LAZY_STR_MIN_RESIDENT
+        {
+            let Some((_, key, bytes)) = oldest.pop() else {
+                break;
+            };
+            victims.push(key.to_owned());
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
+        for key in victims {
+            self.tables.remove(key.as_str());
+        }
+    }
+}
+
 struct CrossKeyIndex {
     paths: Box<[(Option<i32>, Box<str>)]>,
     entries: Box<[(u64, u32)]>,
@@ -704,11 +757,23 @@ impl LazyStringLinks {
         self.plan.is_empty()
     }
 
+    /// Leave recent tables warm after a search, without retaining the bulk budget.
+    pub(crate) fn restore_interactive_budget(&self) {
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if self.bulk_pins.load(Ordering::Acquire) == 0 {
+            cache.evict_to_budget(LAZY_STR_LRU_BUDGET_BYTES, None);
+        }
+    }
+
     pub(crate) fn trim_lru(&self) {
         if self.bulk_pins.load(Ordering::Acquire) > 0 {
             return;
         }
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        // A search may have acquired its pin while we waited for the writer lock.
+        if self.bulk_pins.load(Ordering::Acquire) > 0 {
+            return;
+        }
         guard.tables.clear();
         guard.tables.shrink_to_fit();
         guard.total_bytes = 0;
@@ -842,20 +907,7 @@ impl LazyStringLinks {
                 } else {
                     LAZY_STR_LRU_BUDGET_BYTES
                 };
-                while guard.total_bytes > budget && guard.tables.len() > LAZY_STR_MIN_RESIDENT {
-                    let victim = guard
-                        .tables
-                        .iter()
-                        .filter(|(k, _)| k.as_ref() != path)
-                        .min_by_key(|(_, v)| v.last_tick.load(Ordering::Relaxed))
-                        .map(|(k, _)| k.clone());
-                    let Some(victim_key) = victim else {
-                        break;
-                    };
-                    if let Some(evicted) = guard.tables.remove(&victim_key) {
-                        guard.total_bytes = guard.total_bytes.saturating_sub(evicted.bytes);
-                    }
-                }
+                guard.evict_to_budget(budget, Some(path));
 
                 found
             }
@@ -1927,6 +1979,33 @@ mod tests {
     }
 
     #[test]
+    fn bulk_eviction_keeps_the_newest_tables_and_the_current_insert() {
+        let mut cache = LazyStrCache::default();
+        for tick in 0..100 {
+            cache.tables.insert(
+                tick.to_string().into_boxed_str(),
+                CachedStrTable {
+                    table: CompactStrTable::default(),
+                    bytes: 10,
+                    last_tick: AtomicU64::new(tick),
+                },
+            );
+            cache.total_bytes += 10;
+        }
+        cache.evict_to_budget(30, Some("0"));
+        assert_eq!(cache.total_bytes, 30);
+        assert_eq!(cache.tables.len(), 3);
+        assert!(
+            ["0", "98", "99"]
+                .iter()
+                .all(|&k| cache.tables.contains_key(k))
+        );
+        cache.evict_to_budget(0, None);
+        assert_eq!(cache.total_bytes, LAZY_STR_MIN_RESIDENT * 10);
+        assert!(!cache.tables.contains_key("0"));
+    }
+
+    #[test]
     fn bulk_pin_suspends_eviction_and_trim_reclaims() {
         let specs = [
             (3, "string/equipment.chn.str"),
@@ -1962,9 +2041,17 @@ mod tests {
             }
             assert_eq!(links.cache.read().unwrap().tables.len(), 5);
             assert_eq!(loads.load(Ordering::Relaxed), 5);
+            links.restore_interactive_budget();
+            assert_eq!(links.cache.read().unwrap().tables.len(), 5);
             // Concurrent trim_lru() must not evict tables while a bulk pin is held.
             links.trim_lru();
             assert_eq!(links.cache.read().unwrap().tables.len(), 5);
+            drop(_pin);
+            links.cache.write().unwrap().total_bytes = LAZY_STR_LRU_BUDGET_BYTES + 1;
+            links.restore_interactive_budget();
+            assert!(links.cache.read().unwrap().total_bytes <= LAZY_STR_LRU_BUDGET_BYTES);
+            assert_eq!(links.cache.read().unwrap().tables.len(), 4);
+            let _pin = BulkStrCachePin::acquire(&pin_counter);
             // Exceeding the 1 GiB safety hard cap still evicts down to LAZY_STR_MIN_RESIDENT.
             links.cache.write().unwrap().total_bytes = LAZY_STR_BULK_HARD_CAP_BYTES + 1_000_000;
             let (id, path) = specs[5];

@@ -30,7 +30,7 @@ use crate::core::archive::nkpi::decompiler::{
 use crate::core::archive::nkpi::text_repair::{
     RepairedWideCache, compute_repaired_ids, for_each_wide_pool_text, repair_korean_string_table,
 };
-use crate::core::archive::nkpi::wide_pool::WideStringPool;
+use crate::core::archive::nkpi::wide_pool::{WideEntry, WideStringPool};
 use crate::core::archive::row_edit::{
     DirectorySlots, InsertedEntry, NewEntrySpec, validate_rel_path_segments,
 };
@@ -2030,6 +2030,12 @@ impl NkpiArchive {
         )
     }
 
+    pub(crate) fn restore_string_budget(&self) {
+        if let Some(links) = self.string_links.get() {
+            links.restore_interactive_budget();
+        }
+    }
+
     pub(crate) fn trim_transient_caches(&self) {
         if let Some(links) = self.string_links.get() {
             links.trim_lru();
@@ -2380,8 +2386,7 @@ impl NkpiArchive {
             }
         }
 
-        let bulk_names = scope.path_prefix.is_none()
-            || group_list.iter().map(|(_, rows)| rows.len()).sum::<usize>() >= 4096;
+        let bulk_names = group_list.iter().map(|(_, rows)| rows.len()).sum::<usize>() >= 4096;
         search_nkpi_groups(
             query,
             |pm, scope| {
@@ -3396,40 +3401,65 @@ pub(in crate::core::archive) fn lookup_all_pool_string_ids(
     out
 }
 
+#[derive(Default)]
 pub(in crate::core::archive) struct NameTagIds {
-    name: Box<[i32]>,
-    map_name: Box<[i32]>,
+    name: Vec<i32>,
+    alternate: Vec<i32>,
+    map_name: Vec<i32>,
 }
 
 impl NameTagIds {
-    pub(in crate::core::archive) fn read(
-        ansi: &[u8],
-        wide: &WideStringPool,
-        encoding: TextEncoding,
-        original_wide_len: usize,
-    ) -> Self {
-        let [name, map_name] = lookup_all_pool_string_ids(
-            ansi,
-            wide,
-            encoding,
-            None,
-            &[("[name]", true), ("[map name]", true)],
-            // Other Rayon workers can be waiting on the same once cell.
-            false,
-        )
-        .try_into()
-        .expect("one result per tag");
-        let original_wide_len = original_wide_len & !1;
-        // Mutable IDs can be truncated and reused on undo. Cache original IDs only.
-        let original = |ids: Vec<i32>| {
-            ids.into_iter()
-                .filter(|&id| !Self::appended(id, original_wide_len))
-                .collect()
+    // A token may point at a suffix of a longer pool string. Index that exact
+    // offset once, without decoding the pool again for every non-title tag.
+    fn record(&mut self, id: i32, entry: WideEntry<'_>) {
+        let len = match entry {
+            WideEntry::Ascii(bytes) if bytes.last() == Some(&b']') => bytes.len(),
+            WideEntry::Wide(units) if units.last() == Some(&[b']', 0]) => units.len(),
+            _ => return,
         };
-        Self {
-            name: original(name),
-            map_name: original(map_name),
+        for (tag, ids) in [
+            ("[name]", &mut self.name),
+            ("[name2]", &mut self.alternate),
+            ("[map name]", &mut self.map_name),
+        ] {
+            let Some(start) = len.checked_sub(tag.len()) else {
+                continue;
+            };
+            let matches = match entry {
+                WideEntry::Ascii(bytes) => bytes[start..].eq_ignore_ascii_case(tag.as_bytes()),
+                WideEntry::Wide(units) => units[start..]
+                    .iter()
+                    .zip(tag.as_bytes())
+                    .all(|(&[lo, hi], byte)| hi == 0 && lo.eq_ignore_ascii_case(byte)),
+            };
+            if matches {
+                if let Ok(offset) = i32::try_from(id as usize + start * 2) {
+                    ids.push(offset);
+                }
+                break;
+            }
         }
+    }
+
+    fn read(ansi: &[u8], wide: &WideStringPool) -> Self {
+        let mut tags = Self::default();
+        let mut offset = 0;
+        for entry in ansi.split_inclusive(|&byte| byte == 0) {
+            let Ok(id) = i32::try_from(offset * 2) else {
+                break;
+            };
+            tags.record(
+                id,
+                WideEntry::Ascii(entry.strip_suffix(&[0]).unwrap_or(entry)),
+            );
+            offset += entry.len();
+        }
+        // Do not cache mutable tail IDs: undo can reuse them for different tags.
+        wide.for_each_entry(false, |id, entry| {
+            tags.record(id, entry);
+            true
+        });
+        tags
     }
 
     fn appended(id: i32, original_wide_len: usize) -> bool {
@@ -3446,37 +3476,35 @@ pub(in crate::core::archive) struct NamePools<'a> {
 }
 
 impl NamePools<'_> {
-    fn tag_at(&self, id: i32, map: bool, tags: Option<&NameTagIds>) -> Option<bool> {
+    fn tag_at(
+        &self,
+        id: i32,
+        map: bool,
+        alternate: bool,
+        tags: Option<&NameTagIds>,
+    ) -> Option<bool> {
         if id < 0 {
             return None;
         }
-        let offset = id as usize >> 1;
-        let appended = NameTagIds::appended(id, self.original_wide_len & !1);
         if let Some(tags) = tags
-            && !appended
+            && !NameTagIds::appended(id, self.original_wide_len & !1)
         {
             if map && tags.map_name.contains(&id) {
                 return Some(true);
             }
-            return tags.name.contains(&id).then_some(!map);
-        }
-        // Use the same entry boundaries as the bulk lookup. Edited wide IDs
-        // can point into an appended tail whose offsets are reused on undo.
-        if !appended && offset != 0 {
-            let at_start = if id & 1 == 0 {
-                self.ansi.get(offset - 1) == Some(&0)
-            } else {
-                self.wide.range_matches((offset - 1) * 2, &[0, 0])
-            };
-            if !at_start {
-                return None;
+            if tags.name.contains(&id) {
+                return Some(!map);
             }
+            return (alternate && tags.alternate.contains(&id)).then_some(false);
         }
         let tag = resolve_from_pools(self.ansi, self.wide, id, self.encoding);
         if map && tag.eq_ignore_ascii_case("[map name]") {
             return Some(true);
         }
-        tag.eq_ignore_ascii_case("[name]").then_some(!map)
+        if tag.eq_ignore_ascii_case("[name]") {
+            return Some(!map);
+        }
+        (alternate && tag.eq_ignore_ascii_case("[name2]")).then_some(false)
     }
 }
 
@@ -3490,8 +3518,9 @@ pub(in crate::core::archive) fn nkpi_entry_name(
     resolve_link: SyncLinkResolver<'_>,
 ) -> Option<String> {
     let map = path.ends_with(".map");
+    let alternate = crate::core::archive::script_name::supports_alternate_title(path);
     if matches!(data_type, Some(2..=4)) {
-        if map
+        if (map || alternate)
             && data_type == Some(3)
             && data.len() <= crate::core::catalog::dict::MAX_PLAIN_TEXT_BYTES
         {
@@ -3508,19 +3537,16 @@ pub(in crate::core::archive) fn nkpi_entry_name(
     }
     let tokens = super::decompiler::name_tokens(data)?;
     let tags = if bulk {
-        Some(pools.cache.get_or_init(|| {
-            NameTagIds::read(
-                pools.ansi,
-                pools.wide,
-                pools.encoding,
-                pools.original_wide_len,
-            )
-        }))
+        Some(
+            pools
+                .cache
+                .get_or_init(|| NameTagIds::read(pools.ansi, pools.wide)),
+        )
     } else {
         pools.cache.get()
     };
     extract_nkpi_name_matching(tokens, &resolve, Some(resolve_link), !map, |id| {
-        pools.tag_at(id, map, tags)
+        pools.tag_at(id, map, alternate, tags)
     })
 }
 
@@ -3839,6 +3865,73 @@ mod tests {
     use super::*;
     use crate::core::archive::Source;
     use std::fs;
+
+    #[test]
+    fn explorer_title_cache_accepts_legacy_offsets_and_secondary_names() {
+        let ansi = b"prefix[NAME]\0[name2]\0[name]suffix\0";
+        let raw: Vec<_> = "旧[NaMe]\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let wide = WideStringPool::from_raw_bytes(&raw);
+        for (tag, expected) in [
+            (12, Some("Title")),
+            (3, Some("Title")),
+            (26, Some("Title")),
+            (42, None),
+        ] {
+            let cache = OnceLock::new();
+            for bulk in [false, true, false] {
+                let title = nkpi_entry_name(
+                    "hero.mob",
+                    &[3, tag, 0, 0, 0, 5, 0, 0, 0, 0],
+                    Some(1),
+                    NamePools {
+                        ansi,
+                        wide: &wide,
+                        encoding: TextEncoding::UTF8,
+                        original_wide_len: raw.len(),
+                        cache: &cache,
+                    },
+                    bulk,
+                    |_| "Title".into(),
+                    &|_, _| None,
+                );
+                assert_eq!(title.as_deref(), expected, "tag={tag} bulk={bulk}");
+            }
+        }
+    }
+
+    #[test]
+    fn solid_utf16_title_is_limited_to_supported_script_types() {
+        let data: Vec<_> = "[name2] `雪山守卫`\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let wide = WideStringPool::empty();
+        let cache = OnceLock::new();
+        let title = |path| {
+            nkpi_entry_name(
+                path,
+                &data,
+                Some(3),
+                NamePools {
+                    ansi: &[],
+                    wide: &wide,
+                    encoding: TextEncoding::UTF8,
+                    original_wide_len: 0,
+                    cache: &cache,
+                },
+                true,
+                |_| unreachable!(),
+                &|_, _| None,
+            )
+        };
+        assert_eq!(title("guard.mob").as_deref(), Some("雪山守卫"));
+        assert_eq!(title("guard.str"), None);
+        assert_eq!(title("guard.map"), None);
+        assert!(cache.get().is_none());
+    }
 
     #[test]
     fn plan_fingerprint_nkpi_hashes_ciphertext_and_distinguishes_fixed_encodings() {

@@ -1020,8 +1020,7 @@ impl Source {
             Self::Legacy(a) => a.script_name(path_lower),
             Self::Nkpi(a) => {
                 let e = a.find(path_lower)?;
-                if matches!(e.data_type, 2 | 4) || e.data_type == 3 && !path_lower.ends_with(".map")
-                {
+                if !super::script_name::solid_has_title(path_lower, Some(e.data_type)) {
                     return None;
                 }
                 let data = a.read_data(e);
@@ -1030,9 +1029,7 @@ impl Source {
             Self::Protected(a) => {
                 let row = a.find_row(path_lower)?;
                 let rec = a.records.get(row)?;
-                if matches!(rec.data_type, 2 | 4)
-                    || rec.data_type == 3 && !path_lower.ends_with(".map")
-                {
+                if !super::script_name::solid_has_title(path_lower, Some(rec.data_type as i32)) {
                     return None;
                 }
                 let data = a.read_record(row);
@@ -1885,6 +1882,7 @@ impl Source {
         };
         let scope = |last: bool| SearchScope {
             unpaged: true,
+            include_filename: true,
             started: Some(start),
             name_filter: (last && !filters.is_empty()).then_some(&keep_name),
             cancel,
@@ -1898,6 +1896,13 @@ impl Source {
             }
             _ => None,
         };
+        // Millions of titles can alternate between more .str tables than the
+        // interactive LRU holds. Share the indexer's bounded budget for this pass.
+        let str_pin = requests
+            .iter()
+            .any(|q| q.kind == SearchKind::Name)
+            .then(|| self.pin_bulk_str_cache())
+            .flatten();
         let mut out = self.search_scoped(
             first,
             SearchScope {
@@ -1939,6 +1944,14 @@ impl Source {
                     },
                 )
             };
+        }
+        if let Some(pin) = str_pin {
+            drop(pin);
+            match self {
+                Self::Nkpi(a) => a.restore_string_budget(),
+                Self::Protected(a) => a.restore_string_budget(),
+                _ => {}
+            }
         }
         if out.timed_out || start.elapsed() > super::search::DEFAULT_BUDGET {
             out.timed_out = true;
