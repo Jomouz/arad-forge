@@ -15,15 +15,13 @@ use crate::{
     core::{
         archive::Source,
         catalog::dict::{MAX_PLAIN_TEXT_BYTES, is_plain_script_ext},
-        game_data::{
-            GameIndex, Icon, SkillPreview, read_item_tree_fields, read_script_tree_fields,
-        },
+        game_data::{GameIndex, Icon, read_item_tree_fields, read_script_tree_fields},
         media::ImagePackLibrary,
     },
     service::{StepMutation, WorkspaceSession},
 };
 
-const ICON_EDGE: u32 = 18;
+pub(super) const ICON_EDGE: u32 = 18;
 const CACHE_LIMIT: usize = 512;
 const LOAD_BATCH: usize = 16;
 const _: () = assert!(LOAD_BATCH < usize::BITS as usize);
@@ -66,6 +64,7 @@ impl Thumbnails {
 pub(super) struct FilePreview {
     pub grade: Option<&'static str>,
     pub name: Option<String>,
+    pub description: Option<String>,
     pub bitmap: Option<Bitmap>,
     pub rarity: Option<i32>,
     pub code: Option<i32>,
@@ -82,6 +81,7 @@ impl FilePreview {
     ) -> Option<Self> {
         active().then_some(())?;
         let mut code = None;
+        let mut description = None;
         let (name, icon, rarity) = {
             // Never park a pool worker behind archive indexing or editing. A busy
             // source is retried on a later frame, not cached as a missing icon.
@@ -109,10 +109,7 @@ impl FilePreview {
                     ..Self::default()
                 });
             }
-            if path.ends_with(".skl") {
-                let (name, icon) = Self::read_skill(&source, path, &active)?;
-                (name, icon, None)
-            } else if has_item_rarity(path) {
+            if has_item_rarity(path) {
                 code = match &*source {
                     Source::Classic(pack) => pack
                         .get_file(path)
@@ -145,8 +142,19 @@ impl FilePreview {
                 let (rarity, icon, name) = read_item_tree_fields(&source, path, packs.is_some());
                 (name, icon, rarity)
             } else {
-                let (icon, name) = read_script_tree_fields(&source, path, packs.is_some());
-                (name, icon, None)
+                // Reuse one read for title fallback, icon and description. Do not
+                // parse arbitrarily large scripts just because a folder is visible.
+                if !source
+                    .entry_size(path)
+                    .is_some_and(|size| (1..=MAX_PLAIN_TEXT_BYTES).contains(&size))
+                {
+                    return Some(Self::default());
+                }
+                let raw = source.read_file(path);
+                active().then_some(())?;
+                let fields = read_script_tree_fields(&source, path, &raw, packs.is_some());
+                description = fields.description;
+                (fields.title, fields.icon, None)
             }
         };
         active().then_some(())?;
@@ -155,35 +163,12 @@ impl FilePreview {
             .and_then(|(packs, icon)| thumbnails.get(packs, icon, &active));
         active().then_some(Self {
             grade: None,
+            description,
             name,
             bitmap,
             rarity,
             code,
         })
-    }
-
-    fn read_skill(
-        source: &Source,
-        path: &str,
-        active: impl Fn() -> bool,
-    ) -> Option<(Option<String>, Option<Icon>)> {
-        let raw = source.read_file(path);
-        active().then_some(())?;
-        let preview = SkillPreview::from_bytes(source, path, &raw);
-        active().then_some(())?;
-        let file = path.rsplit('/').next().unwrap_or(path);
-        let name = preview
-            .as_ref()
-            .and_then(|preview| preview.name.split(['\r', '\n']).next())
-            .map(str::trim)
-            .filter(|name| {
-                *name != file
-                    && !name.is_empty()
-                    && !(name.starts_with('<') && name.ends_with('>') && name.contains("::"))
-            })
-            .map(str::to_owned)
-            .or_else(|| source.script_name(path));
-        Some((name, preview.and_then(|preview| preview.icon)))
     }
 }
 
@@ -373,14 +358,19 @@ impl RowIcons {
     }
 
     pub(super) fn queue_tree_visible(&self, paths: &mut Vec<String>, path: &str) {
-        if has_item_rarity(path) || path.ends_with(".qst") || path.ends_with(".map") {
+        if has_item_rarity(path)
+            || path.ends_with(".qst")
+            || path.ends_with(".map")
+            || path.ends_with(".mob")
+        {
             self.queue(paths, path);
         } else {
             self.queue_visible(paths, path);
         }
     }
 
-    fn queue(&self, paths: &mut Vec<String>, path: &str) {
+    // Directory titles also need script previews without mounted image packs.
+    pub(super) fn queue(&self, paths: &mut Vec<String>, path: &str) {
         // While occupied, only intersect the old batch with the whole viewport.
         // New misses must not crowd still-visible work out of the first 16 slots.
         // Once poll frees the slot, the panels collect new misses from scratch.
@@ -504,7 +494,14 @@ pub(super) fn render_icon(ui: &mut Ui<'_>, bitmap: Option<&Bitmap>, file: &str) 
                         },
                     ));
             } else {
-                ui.icon(IconName::File).size(15);
+                let icon = match file.rsplit_once('.').map(|(_, ext)| ext) {
+                    Some("lst") => IconName::List,
+                    Some("str" | "txt") => IconName::FileText,
+                    Some("tbl") => IconName::Table,
+                    _ => IconName::File,
+                };
+                let color = ui.theme().muted_foreground;
+                ui.icon(icon).size(15).text_color(color);
             }
         });
 }
@@ -580,6 +577,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(large.rarity, None);
+    }
+
+    #[test]
+    fn skill_previews_bound_unicode_text_after_expanding_line_breaks() {
+        use crate::core::{
+            archive::{classic::ClassicPack, crypto::CLASSIC_XOR_KEY},
+            text::TextEncoding,
+        };
+        let prefix = "冰".repeat(510);
+        let text = format!("[name2]\n`技能`\n[explain]\n`{prefix}\\n雪山`\n");
+        let source = RwLock::new(Source::Classic(ClassicPack::from_memory_files(
+            b"row-skill".to_vec(),
+            1,
+            CLASSIC_XOR_KEY,
+            TextEncoding::UTF8,
+            &[("test.skl", text.as_bytes())],
+        )));
+        let row = FilePreview::read(
+            &source,
+            None,
+            &mut Thumbnails::default(),
+            &OnceLock::new(),
+            "test.skl",
+            || true,
+        )
+        .unwrap();
+        assert_eq!(row.name.as_deref(), Some("技能"));
+        assert_eq!(row.description.unwrap(), format!("{prefix}\n雪…"));
     }
 
     #[test]

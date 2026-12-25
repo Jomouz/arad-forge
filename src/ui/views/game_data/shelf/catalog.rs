@@ -206,7 +206,7 @@ impl GameDataUi {
                     let preview = row_icons.get(&entry.path);
                     let name = index.item_name(entry);
                     let hint = if writable {
-                        format!("{name} · {id}\n{}\n拖至货架格位放入或替换", entry.path)
+                        format!("{}\n拖至货架格位放入或替换", entry.path)
                     } else {
                         entry.path.clone()
                     };

@@ -4,7 +4,6 @@
 
 use cpui::{IconName, Style, Ui};
 
-use crate::core::catalog::clean_bookmark_summary;
 use crate::ui::shell::AradForgeApp;
 use crate::ui::widgets::code_editor::SectionAction;
 use crate::ui::widgets::{card_style, empty_state, icon_btn, render_bookmark_card};
@@ -208,6 +207,22 @@ impl AradForgeApp {
                                 ui.text(&note).text_sm().muted().truncate().w_fill();
                             }
                         });
+                    if self.session.annotations.right.show_outline_tooltips && resp.hovered() {
+                        ui.tooltip_with(&resp, format_args!("[{}]", sec.name))
+                            .side(cpui::Side::Left)
+                            .children(|ui| {
+                                ui.text(format_args!("[{}]", sec.name)).mono();
+                                if show_notes
+                                    && let Some(full) = self.session.resolve_section_summary(
+                                        sec,
+                                        self.editor.lines(),
+                                        usize::MAX,
+                                    )
+                                {
+                                    ui.text(full);
+                                }
+                            });
+                    }
                     let menu = ui.context_menu(&resp).children(|ui| {
                         if ui.menu_item("跳转到此节").clicked() {
                             *jump_outline_line = Some(sec.line);
@@ -314,15 +329,10 @@ impl AradForgeApp {
                 .fill()
                 .show(|ui, i| {
                     let r = &tags[i];
-                    let summary = r
+                    let comment = r
                         .primary_comment_with_pref(prefer_native)
-                        .and_then(|c| clean_bookmark_summary(c, 34))
-                        .or_else(|| {
-                            r.native_comments
-                                .first()
-                                .and_then(|n| clean_bookmark_summary(&n.text, 30))
-                        })
-                        .unwrap_or_else(|| "暂无注释 — 点击编辑添加".into());
+                        .or_else(|| r.native_comments.first().map(|n| n.text.as_str()))
+                        .unwrap_or("暂无注释 — 点击编辑添加");
                     let (badge_txt, is_custom) = match r.primary_source(prefer_native) {
                         "user" => ("自定义", true),
                         "korean_native" => ("韩文原注", false),
@@ -336,7 +346,7 @@ impl AradForgeApp {
                         &r.tag,
                         Some(badge_txt),
                         is_custom,
-                        &summary,
+                        comment,
                         &format!("编辑 {} 书签", r.tag),
                         &t,
                     ) {
@@ -354,15 +364,13 @@ impl AradForgeApp {
                 .fill()
                 .show(|ui, i| {
                     let rule = &rules[i];
-                    let summary = clean_bookmark_summary(&rule.comment, 34)
-                        .unwrap_or_else(|| rule.comment.clone());
                     let tag_disp = format!("[{}]", rule.tag);
                     if render_bookmark_card(
                         ui,
                         &tag_disp,
                         None,
                         false,
-                        &summary,
+                        &rule.comment,
                         &format!("编辑 {tag_disp} 书签"),
                         &t,
                     ) {
@@ -543,14 +551,16 @@ impl AradForgeApp {
                                 .w_fill()
                                 .line_clamp(2)
                                 .tooltip(note_title);
+                            let example = &hist.steps[group_start];
                             ui.text(format_args!(
                                 "示例：{} · {}",
-                                hist.steps[group_start].file_name, hist.steps[group_start].summary
+                                example.file_name, example.summary
                             ))
                             .text_sm()
                             .mono()
                             .muted()
-                            .truncate();
+                            .truncate()
+                            .tooltip(format_args!("{}\n{}", example.path, example.summary));
                             ui.row()
                                 .w_fill()
                                 .items_center()

@@ -181,23 +181,103 @@ pub(crate) fn read_item_tree_fields(
 }
 
 #[cfg(feature = "gui")]
+#[derive(Default)]
+pub(crate) struct ScriptTreeFields {
+    pub icon: Option<Icon>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+}
+
+fn skill_description(script: &Script, max_chars: usize) -> String {
+    // Join valid atoms and expand escaped line breaks as we go. A short hover
+    // should never assemble a second, full-size copy of a long description.
+    for key in ["explain", "basic explain"] {
+        let mut chars = script
+            .field(key)
+            .iter()
+            .filter_map(|atom| atom.text())
+            .map(|text| {
+                text.trim()
+                    .trim_start_matches(crate::core::text::mixed::GBK_MARKER_STR)
+                    .trim()
+            })
+            .filter(|text| {
+                !text.is_empty()
+                    && !text.starts_with("未找到字符串")
+                    && crate::core::script::syntax::parse_string_link(text).is_none()
+            })
+            .flat_map(|text| text.split("\\n"))
+            .flat_map(|line| std::iter::once('\n').chain(line.chars()))
+            .skip(1);
+        let mut description: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            description.push('…');
+        }
+        if !description.is_empty() {
+            return description;
+        }
+    }
+    String::new()
+}
+
+#[cfg(feature = "gui")]
 pub(crate) fn read_script_tree_fields(
     source: &Source,
     path: &str,
+    raw: &[u8],
     include_icon: bool,
-) -> (Option<Icon>, Option<String>) {
+) -> ScriptTreeFields {
+    let archive_title = || source.script_name_from_bytes_typed(path, raw, None);
     if path.ends_with(".map") {
-        // Maps use the archive title reader and do not expose item-style icons.
-        return (None, source.script_name(path));
+        return ScriptTreeFields {
+            title: archive_title(),
+            ..Default::default()
+        };
     }
-    let Some(script) = Script::read(source, path) else {
-        return (None, None);
+    let valid_title = |title: &String| {
+        !title.is_empty()
+            && title != file_name(path)
+            && !title.starts_with("未找到字符串")
+            && crate::core::script::syntax::parse_string_link(title).is_none()
     };
-    let icon = include_icon.then(|| image_ref(&script, "icon")).flatten();
-    let title = ["name", "name2"]
-        .into_iter()
-        .find_map(|key| crate::core::archive::script_name::clean_tree_name(script.string(key)?));
-    (icon, title)
+    // Use the cheap title reader first when we don't need an icon or skill details.
+    let title_only = !path.ends_with(".skl") && !include_icon;
+    if title_only && let Some(title) = archive_title().filter(valid_title) {
+        return ScriptTreeFields {
+            title: Some(title),
+            ..Default::default()
+        };
+    }
+    let script = Script::parse(source, path, raw);
+    let title = script
+        .as_ref()
+        .and_then(|script| {
+            ["name", "name2"].into_iter().find_map(|key| {
+                crate::core::archive::script_name::clean_tree_name(script.string(key)?)
+                    .filter(valid_title)
+            })
+        })
+        .or_else(|| {
+            if path.ends_with(".skl") || (path.ends_with(".mob") && !title_only) {
+                archive_title().filter(valid_title)
+            } else {
+                None
+            }
+        });
+    let icon = script
+        .as_ref()
+        .filter(|_| include_icon)
+        .and_then(|s| image_ref(s, "icon"));
+    let description = script
+        .as_ref()
+        .filter(|_| path.ends_with(".skl"))
+        .map(|script| skill_description(script, 512))
+        .filter(|s| !s.is_empty());
+    ScriptTreeFields {
+        icon,
+        title,
+        description,
+    }
 }
 
 #[derive(Debug)]
@@ -1471,11 +1551,7 @@ fn skill(script: &Script, path: &str) -> Skill {
     let SkillPreview { name, icon } = SkillPreview::from_script(script, path);
     Skill {
         name,
-        description: script
-            .string("explain")
-            .or_else(|| script.string("basic explain"))
-            .unwrap_or_default()
-            .replace("\\n", "\n"),
+        description: skill_description(script, usize::MAX),
         icon,
         learning: skill_learning(script),
         groups,

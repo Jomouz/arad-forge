@@ -1152,6 +1152,35 @@ impl CompactPathIndex {
             .collect()
     }
 
+    /// Look only at exact-stem direct children in the sorted file bucket. Do not
+    /// infer a directory title from an arbitrary descendant or ambiguous scripts.
+    pub(crate) fn directory_title_path(&self, dir: &str) -> Option<String> {
+        let dir = dir.trim_matches('/');
+        let did = self.find_dir_id(dir)?;
+        let bucket = &self.dir_files[self.dir_nodes[did as usize].files_range()];
+        if bucket.is_empty() || dir.is_empty() {
+            return None;
+        }
+        let prefix = format!("{}.", dir.rsplit('/').next()?);
+        let name = |r: u32| self.name_str(self.row_name[r as usize]);
+        let start = bucket.partition_point(|&r| name(r) < prefix.as_str());
+        let mut result = None;
+        for &row in &bucket[start..] {
+            let Some(ext) = name(row).strip_prefix(&prefix) else {
+                break;
+            };
+            if ext.contains('.') || !crate::core::catalog::dict::is_named_script_ext(name(row)) {
+                continue;
+            }
+            let path = self.path_string(row as usize);
+            if result.as_ref().is_some_and(|old| old != &path) {
+                return None;
+            }
+            result = Some(path);
+        }
+        result
+    }
+
     fn file_position(&self, path: &str) -> Option<(u32, usize)> {
         let (lead, display) = count_leading_slashes(path);
         let (dir, label) = display.rsplit_once('/').unwrap_or(("", display));

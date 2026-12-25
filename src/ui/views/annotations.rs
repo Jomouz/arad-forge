@@ -6,7 +6,8 @@ use cpui::{IconName, Style, Ui};
 
 use crate::core::catalog::annotations::default_annotations_path;
 use crate::core::catalog::{
-    FileNoteSource, builtin_dir_note, clean_bookmark_summary, normalize_rel_path,
+    FileHover, FileNoteSource, SummaryLanguage, builtin_dir_note, clean_bookmark_summary,
+    normalize_rel_path,
 };
 use crate::service::StudioBookmarkRow;
 use crate::ui::shell::AradForgeApp;
@@ -318,7 +319,9 @@ impl AradForgeApp {
                                 ui.text(format_args!("[{}]", item.tag))
                                     .text_sm()
                                     .mono()
-                                    .font_semibold();
+                                    .font_semibold()
+                                    .truncate()
+                                    .tooltip(format_args!("[{}]", item.tag));
                                 if item.is_custom {
                                     ui.badge(scope_badge).primary();
                                 }
@@ -343,7 +346,12 @@ impl AradForgeApp {
                             }
                         });
                     });
-                    ui.text(&preview).text_sm().muted().truncate().w_fill();
+                    ui.text(&preview)
+                        .text_sm()
+                        .muted()
+                        .truncate()
+                        .w_fill()
+                        .tooltip(&item.comment);
                 });
             });
         });
@@ -380,7 +388,6 @@ impl AradForgeApp {
         let prev_src_idx = src_idx;
         let mut do_save_note = false;
         let mut reset_dir_defaults = false;
-        let mut clear_dir_notes = false;
         let mut edit_entry: Option<(usize, String, String)> = None;
         let mut reset_single_dir: Option<String> = None;
         let mut delete_entry: Option<(usize, String)> = None;
@@ -391,19 +398,47 @@ impl AradForgeApp {
             ui.text("左侧文件树显示选项").font_semibold().text_sm();
             ui.container(card_style(&t, false)).children(|ui| {
                 let l = &mut self.session.annotations.left;
+                ui.text("文件树与搜索结果悬浮卡").text_sm();
+                *conv_changed |= ui.segmented(&mut l.file_hover).small().children(|g| {
+                    for (mode, label) in FileHover::OPTIONS {
+                        g.item(mode, label);
+                    }
+                });
+                if l.file_hover != FileHover::Off {
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        ui.text(format_args!("悬停延迟：{} 毫秒", l.file_hover_delay_ms))
+                            .text_sm()
+                            .muted()
+                            .w(165);
+                        let before = l.file_hover_delay_ms;
+                        ui.slider(&mut l.file_hover_delay_ms, 100u32..=1500u32)
+                            .w_fill();
+                        *conv_changed |= before != l.file_hover_delay_ms;
+                    });
+                }
+                ui.text("不影响行内名称、正文悬浮卡或大纲提示。")
+                    .text_sm()
+                    .muted();
+                ui.separator();
                 *conv_changed |= ui
                     .switch(&mut l.show_dir_counts, "显示目录文件数（如 skill (1,363)）")
                     .changed();
                 *conv_changed |= ui
                     .switch(
                         &mut l.show_dir_notes,
-                        "显示目录注释（基础分类 + 自定义备注，右键任意目录可编辑）",
+                        "显示目录注释（自定义备注、基础分类或同名脚本的文件备注）",
                     )
                     .changed();
                 *conv_changed |= ui
                     .switch(
                         &mut l.use_builtin_dir_notes,
                         "启用基础目录分类注释（38 项默认分类，支持逐项编辑或隐藏）",
+                    )
+                    .changed();
+                *conv_changed |= ui
+                    .switch(
+                        &mut l.derive_dir_notes,
+                        "用同名脚本的文件备注补全空白目录备注",
                     )
                     .changed();
                 *conv_changed |= ui
@@ -452,8 +487,20 @@ impl AradForgeApp {
                         {
                             reset_dir_defaults = true;
                         }
-                        if ui.button("全部隐藏").ghost().small().clicked() {
-                            clear_dir_notes = true;
+                        let show = &mut self.session.annotations.left.show_dir_notes;
+                        if ui
+                            .button(if *show {
+                                "隐藏目录备注"
+                            } else {
+                                "显示目录备注"
+                            })
+                            .ghost()
+                            .small()
+                            .tooltip("仅切换文件树中的显示，不删除备注")
+                            .clicked()
+                        {
+                            *show = !*show;
+                            *conv_changed = true;
                         }
                     });
                 });
@@ -570,13 +617,17 @@ impl AradForgeApp {
                                 .overflow_hidden()
                                 .children(|ui| {
                                     ui.icon(IconName::Folder).size(13);
-                                    ui.text(k).text_sm().mono();
+                                    ui.text(k).text_sm().mono().truncate().tooltip(k);
                                     if *is_custom {
                                         ui.badge("自定义").primary();
                                     } else {
                                         ui.badge("基础");
                                     }
-                                    ui.text(format!("— {v}")).text_sm().muted().truncate();
+                                    ui.text(format_args!("— {v}"))
+                                        .text_sm()
+                                        .muted()
+                                        .truncate()
+                                        .tooltip(v);
                                 });
                             ui.row().items_center().gap(2).children(|ui| {
                                 if icon_btn(
@@ -618,9 +669,13 @@ impl AradForgeApp {
                                 .overflow_hidden()
                                 .children(|ui| {
                                     ui.icon(IconName::File).size(13);
-                                    ui.text(k).text_sm().mono();
+                                    ui.text(k).text_sm().mono().truncate().tooltip(k);
                                     ui.badge("自定义").primary();
-                                    ui.text(format!("— {v}")).text_sm().muted().truncate();
+                                    ui.text(format_args!("— {v}"))
+                                        .text_sm()
+                                        .muted()
+                                        .truncate()
+                                        .tooltip(v);
                                 });
                             ui.row().items_center().gap(2).children(|ui| {
                                 if icon_btn(ui, "编辑", IconName::Edit, "编辑此文件备注") {
@@ -661,7 +716,7 @@ impl AradForgeApp {
                             .justify_between()
                             .items_center()
                             .children(|ui| {
-                                ui.text(p).text_sm().mono().truncate();
+                                ui.text(p).text_sm().mono().truncate().tooltip(p);
                                 if icon_btn(ui, "移除", IconName::Close, "取消此置顶项") {
                                     unpin_entry = Some(p.clone());
                                 }
@@ -689,11 +744,6 @@ impl AradForgeApp {
         }
         if reset_dir_defaults {
             match self.session.reset_all_dir_notes_to_default() {
-                Ok(msg) | Err(msg) => *toast_msg = Some(msg),
-            }
-        }
-        if clear_dir_notes {
-            match self.session.clear_all_dir_notes() {
                 Ok(msg) | Err(msg) => *toast_msg = Some(msg),
             }
         }
@@ -756,6 +806,31 @@ impl AradForgeApp {
                         "编辑器行尾内联书签（如 · 技能名称）",
                     )
                     .changed();
+                ui.text("行尾与大纲注释语言").text_sm();
+                *conv_changed |= ui.segmented(&mut r.summary_language).small().children(|g| {
+                    for (language, label) in SummaryLanguage::OPTIONS {
+                        g.item(language, label);
+                    }
+                });
+                ui.text("双语优先级").text_sm();
+                *conv_changed |= ui
+                    .segmented(&mut r.bilingual_korean_first)
+                    .small()
+                    .children(|g| {
+                        g.item(false, "中文优先");
+                        g.item(true, "韩文优先");
+                    });
+                ui.text(match r.summary_language {
+                    SummaryLanguage::Bilingual => {
+                        "优先语言排在前面，空间不足时保留更多文字。缺一种时显示已有注释。"
+                    }
+                    SummaryLanguage::Auto => {
+                        "自动按注释来源排序。选择「中韩双语」后，双语优先级生效。"
+                    }
+                    _ => "单语缺失时留空。选择「中韩双语」后，双语优先级生效。",
+                })
+                .text_sm()
+                .muted();
                 ui.row()
                     .w_fill()
                     .justify_between()
@@ -772,6 +847,12 @@ impl AradForgeApp {
                 ui.separator();
                 *conv_changed |= ui
                     .switch(&mut r.show_outline_notes, "右侧大纲显示节书签摘要")
+                    .changed();
+                *conv_changed |= ui
+                    .switch(
+                        &mut r.show_outline_tooltips,
+                        "悬停大纲行时显示完整节名和摘要",
+                    )
                     .changed();
                 ui.row()
                     .w_fill()

@@ -2,6 +2,7 @@
 //! Tag bookmark resolution, scoped CRUD, directory/file notes, JSON import/export,
 //! hover card description, completion, and studio bookmark querying.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
@@ -9,8 +10,8 @@ use std::path::Path;
 use crate::core::archive::TreeRow;
 use crate::core::catalog::summary::{section_symbol_value, value_bookmark_summary};
 use crate::core::catalog::{
-    AnnotationProfile, FileNoteSource, ResolvedTag, UserTagRule, clean_bookmark_summary,
-    extract_path_ext, normalize_tag,
+    AnnotationProfile, FileNoteSource, ResolvedTag, SummaryLanguage, UserTagRule,
+    clean_bookmark_summary, extract_path_ext, normalize_tag,
 };
 use crate::core::script::{paths::ArchiveLink, structure::Section};
 use crate::core::text::truncate_chars;
@@ -59,30 +60,61 @@ impl StudioBookmarkRow {
     }
 }
 
+fn bilingual_summary(first: &str, second: &str, max_chars: usize) -> String {
+    // The separator and both ellipses count towards the configured width.
+    fn fit(text: &str, limit: usize) -> Cow<'_, str> {
+        if text.chars().nth(limit).is_none() {
+            Cow::Borrowed(text)
+        } else if limit < 2 {
+            Cow::Owned(text.chars().take(limit).collect())
+        } else {
+            Cow::Owned(truncate_chars(text, limit - 1))
+        }
+    }
+    let budget = max_chars.saturating_sub(3);
+    if budget < 2 {
+        return fit(first, max_chars).into_owned();
+    }
+    // Prefer the first language, lending unused space to the other one.
+    let second_share = (budget / 3).max(1).min(second.chars().count());
+    let used = first.chars().count().min(budget - second_share);
+    format!("{} · {}", fit(first, used), fit(second, budget - used))
+}
+
 impl WorkspaceSession {
     pub fn resolve_tag(&self, norm: &str) -> ResolvedTag {
+        self.lookup_tag(norm).into_owned()
+    }
+
+    // Inlays and the outline request these on every frame. Borrow selected tags
+    // rather than cloning every source comment just to display one short line.
+    fn lookup_tag(&self, norm: &str) -> Cow<'_, ResolvedTag> {
         if let Some(found) = self.selected_tags.iter().find(|r| r.norm == norm) {
-            return found.clone();
+            return Cow::Borrowed(found);
         }
         let path_opt = self.selected_path.as_deref();
         let natives = self.tag_index.native_comments_for(path_opt, norm);
-        self.tag_store
-            .resolve_single_for_path(path_opt, &self.tag_index.version_key, norm, natives)
+        Cow::Owned(self.tag_store.resolve_single_for_path(
+            path_opt,
+            &self.tag_index.version_key,
+            norm,
+            natives,
+        ))
     }
 
     pub fn resolve_tag_comment_for_edit(&self, norm: &str) -> String {
-        let r = self.resolve_tag(norm);
+        let r = self.lookup_tag(norm);
         r.primary_comment_with_pref(self.annotations.right.prefer_native_comments)
             .map(str::to_owned)
             .unwrap_or_default()
     }
 
     pub fn resolve_tag_summary(&self, norm: &str, max_chars: usize) -> Option<String> {
-        let r = self.resolve_tag(norm);
-        self.resolved_tag_summary(&r, max_chars)
+        let r = self.lookup_tag(norm);
+        self.resolved_tag_summary(&r, None, max_chars)
     }
 
-    fn resolved_tag_summary(&self, tag: &ResolvedTag, max_chars: usize) -> Option<String> {
+    fn automatic_tag_summary(&self, tag: &ResolvedTag, max_chars: usize) -> Option<String> {
         if let Some(primary) =
             tag.primary_comment_with_pref(self.annotations.right.prefer_native_comments)
             && let Some(clean) = clean_bookmark_summary(primary, max_chars)
@@ -102,19 +134,75 @@ impl WorkspaceSession {
         lines: &[String],
         max_chars: usize,
     ) -> Option<String> {
-        let resolved = self.resolve_tag(&section.norm);
-        let primary =
-            resolved.primary_comment_with_pref(self.annotations.right.prefer_native_comments);
-        if matches!(
+        let resolved = self.lookup_tag(&section.norm);
+        let value = matches!(
             section.norm.as_str(),
             "equipment type" | "attach type" | "type" | "grade"
-        ) && let Some(comment) = primary
-            && let Some(value) = section_symbol_value(section, lines)
-            && let Some(summary) = value_bookmark_summary(comment, value, max_chars)
-        {
-            return Some(summary);
+        )
+        .then(|| section_symbol_value(section, lines))
+        .flatten();
+        self.resolved_tag_summary(&resolved, value, max_chars)
+    }
+
+    fn resolved_tag_summary(
+        &self,
+        resolved: &ResolvedTag,
+        value: Option<&str>,
+        max_chars: usize,
+    ) -> Option<String> {
+        let right = &self.annotations.right;
+        let language = right.summary_language;
+        if language == SummaryLanguage::Auto {
+            return value
+                .and_then(|v| {
+                    let comment =
+                        resolved.primary_comment_with_pref(right.prefer_native_comments)?;
+                    value_bookmark_summary(comment, v, max_chars)
+                })
+                .or_else(|| self.automatic_tag_summary(resolved, max_chars));
         }
-        self.resolved_tag_summary(&resolved, max_chars)
+
+        // Classify before truncation, and parse each source at most once even
+        // when looking for both languages (enum tables can be quite long).
+        let native = || resolved.native_comments.iter().map(|n| n.text.as_str());
+        let comments = resolved
+            .user_comment
+            .as_deref()
+            .into_iter()
+            .chain(native().filter(|_| right.prefer_native_comments))
+            .chain(resolved.library_comment.as_deref())
+            .chain(resolved.prase_comment.as_deref())
+            .chain(native().filter(|_| !right.prefer_native_comments));
+        let (mut chinese, mut korean) = (None, None);
+        for comment in comments {
+            let Some(full) = value
+                .and_then(|v| value_bookmark_summary(comment, v, usize::MAX))
+                .or_else(|| clean_bookmark_summary(comment, usize::MAX))
+            else {
+                continue;
+            };
+            match crate::core::catalog::collector::classify_comment_lang(&full) {
+                "中" if language != SummaryLanguage::Korean && chinese.is_none() => {
+                    chinese = Some(full)
+                }
+                "韩" if language != SummaryLanguage::Chinese && korean.is_none() => {
+                    korean = Some(full)
+                }
+                _ => continue,
+            }
+            if language != SummaryLanguage::Bilingual || chinese.is_some() && korean.is_some() {
+                break;
+            }
+        }
+        let (first, second) = if right.bilingual_korean_first {
+            (korean, chinese)
+        } else {
+            (chinese, korean)
+        };
+        match (first, second) {
+            (Some(first), Some(second)) => Some(bilingual_summary(&first, &second, max_chars)),
+            (one, other) => one.or(other).map(|text| truncate_chars(&text, max_chars)),
+        }
     }
 
     /// Saves or clears a user tag bookmark scoped by `(scope, file_type)` and persists `annotations.json`.
@@ -170,7 +258,19 @@ impl WorkspaceSession {
     }
 
     pub fn set_dir_note(&mut self, dir_path: &str, note: &str) -> Result<String, String> {
-        self.annotations.set_dir_note(dir_path, note);
+        let key = crate::core::catalog::normalize_rel_path(dir_path);
+        if note.trim().is_empty()
+            && self
+                .tree
+                .as_ref()
+                .and_then(|tree| tree.directory_title_path(&key))
+                .is_some()
+        {
+            // An empty override hides a derived title too, until the user resets it.
+            self.annotations.dir_notes.insert(key, String::new());
+        } else {
+            self.annotations.set_dir_note(dir_path, note);
+        }
         self.save_annotations()?;
         let msg = if note.trim().is_empty() {
             format!("已清空目录备注：{dir_path}")
@@ -661,6 +761,24 @@ pub(super) fn invalidate_file_names(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bilingual_limits_include_separator_and_ellipses() {
+        for limit in 0..32 {
+            let text = bilingual_summary("第一种语言的摘要", "두 번째 언어의 설명", limit);
+            assert!(text.chars().count() <= limit, "{limit}: {text}");
+            if limit >= 5 {
+                assert!(
+                    text.starts_with('第') && text.contains(" · 두"),
+                    "{limit}: {text}"
+                );
+            }
+        }
+        assert_eq!(
+            bilingual_summary("中文", "한국어", usize::MAX),
+            "中文 · 한국어"
+        );
+    }
 
     #[cfg(feature = "gui")]
     #[test]

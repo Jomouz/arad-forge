@@ -2194,9 +2194,7 @@ impl GameDataUi {
             ui.heading(&skill.name);
         });
         if !skill.description.is_empty() {
-            ui.text(&skill.description)
-                .line_clamp(3)
-                .tooltip(&skill.description);
+            ui.text(&skill.description).w_fill();
         }
         let tree = self.current_view() == View::Tree;
         let path = if tree {
@@ -2628,7 +2626,12 @@ fn sidebar_row(
         .surface
         .mix(theme.accent, super::SELECTED_ROW_ACCENT_MIX);
     ui.with_theme(theme, |ui| {
-        let mut button = ui.sidebar_item(&mut active, true, label).tooltip(hint);
+        let button = ui.sidebar_item(&mut active, true, label);
+        let mut button = if hint.contains(label) {
+            button.tooltip(hint)
+        } else {
+            button.tooltip(format_args!("{label}\n{hint}"))
+        };
         if let Some(icon) = icon {
             button = button.icon(icon);
         }

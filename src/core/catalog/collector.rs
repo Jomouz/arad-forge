@@ -488,18 +488,26 @@ fn is_useful_native_comment(s: &str) -> bool {
     if s.is_empty() || s.chars().count() > 80 || s.contains('\u{FFFD}') {
         return false;
     }
-    s.chars().any(is_non_ascii_letter)
+    s.chars().any(|ch| cjk_script(ch).is_some())
 }
 
-fn is_non_ascii_letter(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{AC00}'..='\u{D7A3}'
-            | '\u{3131}'..='\u{318E}'
-            | '\u{3040}'..='\u{309F}'
-            | '\u{30A0}'..='\u{30FF}'
-            | '\u{4E00}'..='\u{9FFF}'
-    )
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Script {
+    // Shared ideographs alone are ambiguous. Keep the existing Chinese fallback;
+    // kana and then Hangul are stronger evidence in mixed comments.
+    Han,
+    Kana,
+    Hangul,
+}
+
+fn cjk_script(ch: char) -> Option<Script> {
+    match ch {
+        '가'..='힣' | 'ㄱ'..='ㆎ' | '\u{1100}'..='\u{11ff}' => Some(Script::Hangul),
+        // Exclude shared punctuation (・) and standalone length/voicing marks.
+        'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ｦ'..='ｯ' | 'ｱ'..='ﾝ' => Some(Script::Kana),
+        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' => Some(Script::Han),
+        _ => None,
+    }
 }
 
 /// Returns `true` when `s` appears to be a non-Chinese foreign script name or comment:
@@ -510,21 +518,14 @@ pub fn is_foreign_script_name(s: &str) -> bool {
     if trimmed.is_empty() || trimmed.starts_with("未找到字符串") {
         return false;
     }
-    let mut has_hangul = false;
-    let mut has_kana = false;
     let mut has_cjk = false;
     let mut has_ascii_alpha = false;
     for ch in trimmed.chars() {
-        match ch {
-            '\u{AC00}'..='\u{D7A3}' | '\u{3131}'..='\u{318E}' => has_hangul = true,
-            '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' => has_kana = true,
-            '\u{4E00}'..='\u{9FFF}' => has_cjk = true,
-            c if c.is_ascii_alphabetic() => has_ascii_alpha = true,
-            _ => {}
+        match cjk_script(ch) {
+            Some(Script::Hangul | Script::Kana) => return true,
+            Some(Script::Han) => has_cjk = true,
+            None => has_ascii_alpha |= ch.is_ascii_alphabetic(),
         }
-    }
-    if has_hangul || has_kana {
-        return true;
     }
     if has_cjk || !has_ascii_alpha {
         return false;
@@ -545,25 +546,31 @@ pub fn is_foreign_script_name(s: &str) -> bool {
     true
 }
 
-fn classify_comment_lang(s: &str) -> &'static str {
-    let mut has_hangul = false;
-    let mut has_kana = false;
-    let mut has_cjk = false;
-    for ch in s.chars() {
-        match ch {
-            '\u{AC00}'..='\u{D7A3}' | '\u{3131}'..='\u{318E}' => has_hangul = true,
-            '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' => has_kana = true,
-            '\u{4E00}'..='\u{9FFF}' => has_cjk = true,
-            _ => {}
-        }
+pub(crate) fn classify_comment_lang(s: &str) -> &'static str {
+    match s.chars().filter_map(cjk_script).max() {
+        Some(Script::Hangul) => "韩",
+        Some(Script::Kana) => "日",
+        Some(Script::Han) => "中",
+        None => "原",
     }
-    if has_hangul {
-        "韩"
-    } else if has_kana {
-        "日"
-    } else if has_cjk {
-        "中"
-    } else {
-        "原"
+}
+
+#[test]
+fn comment_language_uses_letters_not_shared_punctuation() {
+    for (text, expected) in [
+        ("攻击・防御", "中"),
+        ("装備の効果", "日"),
+        ("ｽｷﾙ効果", "日"),
+        ("・ー", "原"),
+        ("HP +10", "原"),
+        ("한", "韩"),
+        ("攻击力 / 공격력", "韩"),
+        ("攻撃力", "中"),
+        ("技能等级", "中"),
+    ] {
+        assert_eq!(classify_comment_lang(text), expected, "{text}");
+        assert_eq!(is_useful_native_comment(text), expected != "原", "{text}");
     }
+    assert!(!is_foreign_script_name("攻击・防御"));
+    assert!(is_foreign_script_name("ｽｷﾙ効果"));
 }

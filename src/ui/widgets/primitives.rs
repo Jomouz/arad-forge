@@ -88,7 +88,7 @@ pub fn render_bookmark_card(
     tag_label: &str,
     badge_txt: Option<&str>,
     is_custom: bool,
-    summary: &str,
+    comment: &str,
     edit_tip: &str,
     t: &Theme,
 ) -> bool {
@@ -121,7 +121,8 @@ pub fn render_bookmark_card(
                             .text_sm()
                             .mono()
                             .font_semibold()
-                            .truncate();
+                            .truncate()
+                            .tooltip(tag_label);
                         if let Some(badge) = badge_txt {
                             if is_custom {
                                 ui.badge(badge).primary();
@@ -134,7 +135,13 @@ pub fn render_bookmark_card(
                     edit_clicked = true;
                 }
             });
-            ui.text(summary).text_sm().muted().truncate().w_fill();
+            let summary = crate::core::catalog::clean_bookmark_summary(comment, 34);
+            ui.text(summary.as_deref().unwrap_or(comment))
+                .text_sm()
+                .muted()
+                .truncate()
+                .w_fill()
+                .tooltip(comment);
         });
     });
     edit_clicked

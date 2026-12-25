@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use cpui::{Color, Font, IconName, Response, Side, Style, TextDirection, Ui};
 
 use crate::core::archive::{RowKind, SearchKind};
-use crate::core::catalog::{builtin_dir_note, clean_bookmark_summary};
+use crate::core::catalog::{FileHover, FileNoteSource, clean_bookmark_summary};
 use crate::core::text::{format_count, truncate_chars};
 use crate::service::SEARCH_KIND_OPTIONS;
 use crate::ui::shell::{AradForgeApp, TreeReveal};
@@ -79,7 +79,10 @@ fn fit_note_text<'a>(
             head = cluster.range.end;
         }
     });
-    if bidi || head == 0 || head >= text.len() {
+    if head == 0 && !bidi {
+        return Cow::Borrowed("…");
+    }
+    if bidi || head >= text.len() {
         return Cow::Borrowed(text);
     }
     Cow::Owned(format!("{}…", &text[..head]))
@@ -128,17 +131,28 @@ fn file_row_label(ui: &mut Ui<'_>, row: FileRowDisplay<'_>) {
             let small = Font::ui(theme.font_size_sm);
             let available = ui.available_width();
             let measure = |font, text: &str| ui.font_system().measure(font, text).ceil();
-            let shown_code = row.code.filter(|&id| !redundant_file_code(row.file, id));
-            let id_w = shown_code.map_or(0.0, |id| measure(small, &format!("<{id}>")) + GAP);
+            // Keep identifiers in the tooltip when the inline ID would crowd out the name.
+            let mut shown_code = row.code.filter(|&id| !redundant_file_code(row.file, id));
+            let mut id_w = shown_code.map_or(0.0, |id| measure(small, &format!("<{id}>")) + GAP);
+            if row.note.is_some() && available - id_w < 7.0 * theme.font_size {
+                shown_code = None;
+                id_w = 0.0;
+            }
             let budget = (available - id_w - 1.0).max(0.0);
             let note_raw = row.note.filter(|s| !s.is_empty());
             let note_full = note_raw.map(|s| format!("— {s}"));
             let dash_w = measure(small, "— ");
             let note_w = note_full.as_deref().map_or(0.0, |s| measure(small, s));
             let full_w = measure(font, row.file);
-            let file_w = note_full
-                .as_deref()
-                .map_or(budget, |_| (budget - GAP - note_w).max(budget * 0.62));
+            let file_w = note_full.as_deref().map_or(budget, |_| {
+                // Short localized names often distinguish otherwise similar monster/skill paths.
+                let note_budget = if row.file.ends_with(".mob") || row.file.ends_with(".skl") {
+                    (budget - 6.0 * theme.font_size).clamp(budget * 0.50, budget * 0.64)
+                } else {
+                    (budget * 0.38).max(48.0).min(budget * 0.50)
+                };
+                budget - (GAP + note_w).min(note_budget)
+            });
             let folded_label = row.folded_suffix.and_then(|suffix| {
                 let prefix = row.file.strip_suffix(suffix)?;
                 let folded = format!("…{suffix}");
@@ -225,6 +239,36 @@ fn tree_dir_toggle(ui: &mut Ui<'_>, click: Option<(String, Response)>) -> Option
     )
 }
 
+fn skill_hint(ui: &mut Ui<'_>, preview: Option<&row_icons::FilePreview>, mode: FileHover) {
+    if mode == FileHover::Detailed
+        && let Some(text) = preview.and_then(|entry| entry.description.as_deref())
+    {
+        // Leave space for title, path and actions even in short windows.
+        let lines = (ui.window_size().1 / (ui.theme().font_size_sm * 1.7) - 9.0).clamp(2.0, 24.0);
+        ui.text(text).line_clamp(lines as u32);
+        ui.text("在可视化中查看完整技能说明").text_sm().muted();
+    }
+}
+
+fn folder_color(theme: &cpui::Theme) -> Color {
+    let tint = theme.foreground.mix(theme.accent, 0.52);
+    // The selected row already contains the accent. Maintain contrast against that tint.
+    if theme.is_dark() {
+        tint.mix(Color::hex(0xffffff), 0.16)
+    } else {
+        tint.mix(Color::hex(0), 0.15)
+    }
+}
+
+fn tree_note_color(theme: &cpui::Theme) -> Color {
+    let muted = theme.foreground.mix(theme.muted_foreground, 0.38);
+    if theme.is_dark() {
+        muted
+    } else {
+        muted.mix(Color::hex(0), 0.14)
+    }
+}
+
 fn file_extension_color(label: &str, dark: bool) -> Option<Color> {
     let (light, night) = match label.rsplit_once('.')?.1 {
         "str" => (0x005e4e, 0x62d4bb),
@@ -289,6 +333,8 @@ impl AradForgeApp {
                         .w(select_width * scale)
                         .aria_label("搜索类型");
                     let hint = match *kind {
+                        2 => "显示名或文件名…",
+                        3 => "完整路径或片段…",
                         4 => "[HP MAX] 或 [minimum level]>=50",
                         5 => "排除名称或路径…",
                         _ if i > 0 => "在结果中搜索…",
@@ -460,6 +506,10 @@ impl AradForgeApp {
             let fold_prefixes = self.session.annotations.left.fold_file_prefixes;
             let show_dir_counts = self.session.annotations.left.show_dir_counts;
             let show_file_notes = self.session.annotations.left.show_file_notes;
+            let file_hover = self.session.annotations.left.file_hover;
+            let hover_delay = std::time::Duration::from_millis(
+                self.session.annotations.left.file_hover_delay_ms.into(),
+            );
             let mut dir_click = None;
             let mut pick_file: Option<String> = None;
             let mut edit_note: Option<(bool, String)> = None;
@@ -483,7 +533,12 @@ impl AradForgeApp {
 
             // Revealing a file can expand the tree and load row icons. Jump
             // directly rather than painting intermediate rows during a glide.
-            let indent_step = ((width / scale - 160.0) / 20.0).clamp(4.0, 14.0);
+            const CHEVRON: f32 = 13.0;
+            const TREE_GAP: f32 = 5.0;
+            let indent_step = (width / scale / 16.0).clamp(12.0, 20.0);
+            // Keep room for the distinguishing filename suffix and a short note in narrow panes.
+            let indent_limit = ((width - 150.0) * 0.5).clamp(24.0, 120.0);
+            let folder_color = folder_color(&t);
             let archive = self.session.source_revision;
             #[cfg(any(windows, target_os = "macos"))]
             let drag_waker = ui.waker();
@@ -495,10 +550,11 @@ impl AradForgeApp {
             let tree_list = tree.show(|ui, i| {
                 let row = &self.session.rows[i];
                 let is_dir = row.kind == RowKind::Dir;
-                let is_skill = !is_dir && row.full_path.ends_with(".skl");
+                let use_preview =
+                    !is_dir && (row.full_path.ends_with(".skl") || row.full_path.ends_with(".mob"));
                 let is_map = !is_dir && row.full_path.ends_with(".map");
                 let preview = self.media.row_icons.get(&row.full_path);
-                let file_note = if (is_skill || is_map) && show_file_notes {
+                let file_note = if (use_preview || is_map) && show_file_notes {
                     self.session.annotations.combine_file_note(
                         &row.full_path,
                         preview.and_then(|entry| entry.name.clone()),
@@ -543,13 +599,15 @@ impl AradForgeApp {
                 };
                 let is_sel = selected == Some(row.full_path.as_str());
                 let bg = t.surface;
-                let indent = (row.depth as f32 * indent_step).min(width * 0.18) + 4.0;
+                // Reserve the disclosure column for leaves too, independent of thumbnail loading.
+                let disclosure = if is_dir { 0.0 } else { CHEVRON + TREE_GAP };
+                let indent = (row.depth as f32 * indent_step).min(indent_limit) + 4.0 + disclosure;
                 let st = Style::row()
                     .fill()
                     .min_w(0)
                     .pl(indent)
                     .pr(3)
-                    .gap(5)
+                    .gap(TREE_GAP)
                     .items_center()
                     .rounded(4)
                     .overflow_hidden()
@@ -561,6 +619,36 @@ impl AradForgeApp {
                     None
                 };
 
+                let notes = &self.session.annotations;
+                let mut title_preview = preview;
+                let derived = if is_dir
+                    && dir_note.is_none()
+                    && notes.left.show_dir_notes
+                    && notes.left.derive_dir_notes
+                    && show_file_notes
+                    && !notes.has_dir_override(&row.full_path)
+                    && let Some(path) = self
+                        .session
+                        .tree
+                        .as_ref()
+                        .and_then(|tree| tree.directory_title_path(&row.full_path))
+                {
+                    let cached = self.media.row_icons.get(&path);
+                    title_preview = cached;
+                    let source = notes.left.file_note_source;
+                    if cached.is_none()
+                        && source != FileNoteSource::CustomOnly
+                        && !(source == FileNoteSource::CustomThenNative
+                            && notes.custom_file_note(&path).is_some())
+                    {
+                        self.media.row_icons.queue(&mut visible_icons, &path);
+                    }
+                    notes.combine_file_note(&path, cached.and_then(|preview| preview.name.clone()))
+                } else {
+                    None
+                };
+                let dir_note = dir_note.or(derived.as_deref());
+
                 let render_content = |ui: &mut Ui<'_>| match row.kind {
                     RowKind::Dir => {
                         let open = self.session.expanded.contains(&row.full_path);
@@ -569,29 +657,36 @@ impl AradForgeApp {
                         } else {
                             IconName::ChevronRight
                         })
-                        .size(13);
+                        .size(CHEVRON)
+                        .text_color(t.muted_foreground);
                         ui.icon(if open {
                             IconName::FolderOpen
                         } else {
                             IconName::Folder
                         })
-                        .size(16);
-                        let tip = match dir_note {
-                            Some(dn) => Cow::Owned(format!("{} — {dn}", row.full_path)),
-                            None => Cow::Borrowed(row.full_path.as_str()),
-                        };
+                        .size(row_icons::ICON_EDGE as f32)
+                        .text_color(folder_color);
                         ui.text(&row.label)
+                            .font_semibold()
                             .truncate()
-                            .layout_priority(2.0)
-                            .tooltip(tip.as_ref());
+                            .layout_priority(2.0);
                         if let Some(dn) = dir_note {
-                            ui.text(format!("— {dn}"))
+                            ui.text(format_args!("— {dn}"))
                                 .text_sm()
-                                .muted()
-                                .truncate()
-                                .tooltip(tip.as_ref());
+                                .text_color(tree_note_color(&t))
+                                .truncate();
                         }
-                        if show_dir_counts && row.file_count > 0 {
+                        if show_dir_counts
+                            && row.file_count > 0
+                            && dir_note.is_none_or(|note| {
+                                let fonts = ui.font_system();
+                                let label = fonts.measure(Font::ui(t.font_size), &row.label);
+                                let note = fonts.measure(Font::ui(t.font_size_sm), note);
+                                // Count is secondary; the complete value is also in the tooltip.
+                                indent + label + note + 10.0 * t.font_size < width
+                            })
+                        {
+                            ui.spacer();
                             ui.text(format!("({})", format_count(row.file_count)))
                                 .text_sm()
                                 .muted();
@@ -610,9 +705,6 @@ impl AradForgeApp {
                             preview.and_then(|entry| entry.bitmap.as_ref()),
                             &row.label,
                         );
-                        if let Some(grade) = preview.and_then(|p| p.grade) {
-                            ui.badge(grade);
-                        }
                         let folded_suffix = fold_prefixes
                             .then(|| {
                                 self.session
@@ -629,11 +721,14 @@ impl AradForgeApp {
                                 folded_suffix,
                                 note: file_note.as_deref(),
                                 file_color: label_color,
-                                note_color: rarity_color.unwrap_or(t.muted_foreground),
+                                note_color: rarity_color.unwrap_or_else(|| tree_note_color(&t)),
                                 code,
                                 directory: "",
                             },
                         );
+                        if let Some(grade) = preview.and_then(|p| p.grade) {
+                            ui.badge(grade);
+                        }
                     }
                 };
                 // Avoid activating a replacement row when a branch shifts indices during a click.
@@ -659,19 +754,26 @@ impl AradForgeApp {
                             &drag_waker,
                         );
                     }
-                    if !is_dir && resp.hovered() {
+                    if file_hover != FileHover::Off && resp.hovered() {
                         // One hover target includes the icon and the space between
                         // columns. Keep the neighboring rows clear for comparison.
                         ui.tooltip_with(&resp, &row.full_path)
                             .side(Side::Right)
-                            .delay(std::time::Duration::from_millis(100))
+                            .delay(hover_delay)
                             .children(|ui| {
-                                if let Some(note) = &file_note {
+                                if let Some(note) = dir_note.or(file_note.as_deref()) {
                                     ui.text(note).font_medium();
                                 }
+                                skill_hint(ui, title_preview, file_hover);
                                 ui.text(&row.full_path);
-                                #[cfg(any(windows, target_os = "macos"))]
-                                ui.text("可拖出原始文件").text_sm().muted();
+                                if is_dir && show_dir_counts {
+                                    ui.text(format_args!("{} 个文件", row.file_count));
+                                }
+                                if !is_dir {
+                                    render_code(ui, preview.and_then(|p| p.code));
+                                    #[cfg(any(windows, target_os = "macos"))]
+                                    ui.text("可拖出原始文件").text_sm().muted();
+                                }
                             });
                     }
 
@@ -682,9 +784,7 @@ impl AradForgeApp {
                         } else {
                             annotations.custom_file_note(&row.full_path).is_some()
                         };
-                        let can_reset_dir = is_dir
-                            && annotations.has_dir_override(&row.full_path)
-                            && builtin_dir_note(&row.full_path).is_some();
+                        let can_reset_dir = is_dir && annotations.has_dir_override(&row.full_path);
                         let is_pinned = annotations.is_pinned(&row.full_path);
                         let can_edit_tree = self.session.source_can_edit_tree;
                         if is_dir {
@@ -911,7 +1011,7 @@ impl AradForgeApp {
                         }
                         if can_reset_dir
                             && ui
-                                .menu_item("恢复基础默认注释")
+                                .menu_item("恢复默认目录备注")
                                 .icon(IconName::Rollback)
                                 .clicked()
                         {
@@ -1211,10 +1311,20 @@ impl AradForgeApp {
                             .truncate()
                             .tooltip(warning);
                     } else if narrow {
-                        ui.text(format_args!("{} 条", res.hits.len()))
-                            .text_sm()
-                            .muted()
-                            .truncate();
+                        ui.text(format_args!(
+                            "{} 条{}",
+                            res.hits.len(),
+                            if res.truncated { "+" } else { "" }
+                        ))
+                        .text_sm()
+                        .muted()
+                        .truncate()
+                        .tooltip(format_args!(
+                            "{} 条{} · {} ms",
+                            res.hits.len(),
+                            if res.truncated { "+" } else { "" },
+                            res.elapsed_ms
+                        ));
                     } else {
                         ui.text(format_args!(
                             "{} 条{} · {} ms",
@@ -1234,6 +1344,10 @@ impl AradForgeApp {
 
             let selected = self.session.selected_path.as_deref();
             let show_file_notes = self.session.annotations.left.show_file_notes;
+            let file_hover = self.session.annotations.left.file_hover;
+            let hover_delay = std::time::Duration::from_millis(
+                self.session.annotations.left.file_hover_delay_ms.into(),
+            );
             let clip_hint = self
                 .dialogs
                 .tree_clipboard
@@ -1275,11 +1389,11 @@ impl AradForgeApp {
                     .name
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .or_else(|| preview?.name.as_deref())
                     .filter(|n| {
                         *n != filename
                             && !(n.starts_with('<') && n.ends_with('>') && n.contains("::"))
-                    });
+                    })
+                    .or_else(|| preview?.name.as_deref());
                 let display_note = if show_file_notes {
                     self.session
                         .annotations
@@ -1317,7 +1431,7 @@ impl AradForgeApp {
                                     folded_suffix: None,
                                     note: display_note.as_deref(),
                                     file_color: label_color,
-                                    note_color: rarity.unwrap_or(t.muted_foreground),
+                                    note_color: rarity.unwrap_or_else(|| tree_note_color(&t)),
                                     code: preview.and_then(|p| p.code),
                                     directory,
                                 },
@@ -1450,21 +1564,39 @@ impl AradForgeApp {
                         locate_clicked
                     });
                     let locate = super::track_menu(ui, menu).unwrap_or_default();
-                    let title = display_note.as_deref().or(native_name).unwrap_or(filename);
-                    ui.tooltip_with(&resp, format_args!("{title}\n{}\n{} 字节", h.path, h.size))
+                    if file_hover != FileHover::Off {
+                        let title = display_note.as_deref().unwrap_or(filename);
+                        ui.tooltip_with(
+                            &resp,
+                            format_args!("{title}\n{}\n{} 字节", h.path, h.size),
+                        )
+                        .side(Side::Right)
+                        .delay(hover_delay)
                         .children(|ui| {
                             ui.text(title).font_medium();
+                            skill_hint(ui, preview, file_hover);
                             ui.text(&h.path).mono();
+                            render_code(ui, preview.and_then(|p| p.code));
                             ui.text(format_args!("{} 字节", format_count(h.size)))
                                 .muted();
                         });
+                    }
                     if resp.clicked() || locate {
-                        let query = (!locate
-                            && matches!(
-                                search.request.kind,
-                                SearchKind::String | SearchKind::Name | SearchKind::Script
-                            ))
-                        .then(|| search.request.keyword.clone());
+                        // A filename-only hit has no corresponding text to find in the editor.
+                        let req = &search.request;
+                        let highlight = match req.kind {
+                            SearchKind::String | SearchKind::Script => true,
+                            SearchKind::Name => h.name.as_deref().is_some_and(|name| {
+                                crate::core::text::search::KeywordMatcher::new(
+                                    &req.keyword,
+                                    req.start_match,
+                                    req.use_like,
+                                )
+                                .matches(name)
+                            }),
+                            _ => false,
+                        };
+                        let query = (!locate && highlight).then(|| search.request.keyword.clone());
                         pick = Some((h.path.clone(), query, locate));
                     }
                 });
@@ -1573,6 +1705,7 @@ impl AradForgeApp {
         let mut pin_open_dir: Option<String> = None;
         let mut unpin_path: Option<String> = None;
 
+        let mut hovered_icons = Vec::new();
         let pin_box = Style::column()
             .w_fill()
             .p(6)
@@ -1598,23 +1731,29 @@ impl AradForgeApp {
                     .muted();
                 });
             for p in &self.session.annotations.left.pinned_paths {
-                let is_file = self
-                    .session
-                    .tree
-                    .as_ref()
-                    .is_some_and(|t| t.contains_file_or_rooted(p));
+                // Pins are normalized without leading slashes. Use the actual archive
+                // key for previews and navigation, retaining the stored key to unpin.
+                let file_path = self.session.tree.as_ref().and_then(|tree| {
+                    if tree.contains_file(p) {
+                        Some(Cow::Borrowed(p.as_str()))
+                    } else {
+                        tree.file_path_or_rooted(p.clone()).map(Cow::Owned)
+                    }
+                });
+                let is_file = file_path.is_some();
+                let archive_path = file_path.as_deref().unwrap_or(p);
                 let short = p.rsplit('/').next().unwrap_or(p);
                 let custom_note: Option<Cow<'_, str>> = if is_file {
                     if self.session.annotations.left.show_file_notes {
                         let native = self
                             .session
                             .file_name_cache
-                            .get(p)
+                            .get(archive_path)
                             .and_then(|opt| opt.as_deref())
                             .or_else(|| {
                                 self.media
                                     .row_icons
-                                    .get(p)
+                                    .get(archive_path)
                                     .and_then(|entry| entry.name.as_deref())
                             })
                             .filter(|n| {
@@ -1631,10 +1770,7 @@ impl AradForgeApp {
                         None
                     }
                 } else {
-                    self.session
-                        .annotations
-                        .effective_dir_note_ref(p)
-                        .map(Cow::Borrowed)
+                    self.session.resolve_tree_dir_note(p).map(Cow::Borrowed)
                 };
                 let row_st = Style::row()
                     .w_fill()
@@ -1644,7 +1780,8 @@ impl AradForgeApp {
                     .items_center()
                     .rounded(4)
                     .overflow_hidden();
-                let selected = is_file && self.session.selected_path.as_ref() == Some(p);
+                let selected =
+                    is_file && self.session.selected_path.as_deref() == Some(archive_path);
                 let row_st = if selected {
                     row_st.bg(t.surface.mix(t.accent, SELECTED_ROW_ACCENT_MIX))
                 } else {
@@ -1672,21 +1809,41 @@ impl AradForgeApp {
                                     IconName::Folder
                                 })
                                 .size(12);
-                                if let Some(note) = custom_note {
-                                    let tip = format!("{p} — {note}");
-                                    ui.text(short).truncate().layout_priority(2.0).tooltip(&tip);
-                                    ui.text(format!("— {note}"))
-                                        .text_sm()
-                                        .muted()
-                                        .truncate()
-                                        .tooltip(&tip);
-                                } else {
-                                    ui.text(short).truncate().tooltip(p);
+                                ui.text(short).truncate().layout_priority(2.0);
+                                if let Some(note) = custom_note.as_deref() {
+                                    ui.text(format!("— {note}")).text_sm().muted().truncate();
                                 }
                             });
+                        let left = &self.session.annotations.left;
+                        if left.file_hover != FileHover::Off && resp.hovered() {
+                            if is_file
+                                && left.file_hover == FileHover::Detailed
+                                && p.ends_with(".skl")
+                            {
+                                self.media
+                                    .row_icons
+                                    .queue_visible(&mut hovered_icons, archive_path);
+                            }
+                            ui.tooltip_with(&resp, p)
+                                .side(Side::Right)
+                                .delay(std::time::Duration::from_millis(
+                                    left.file_hover_delay_ms.into(),
+                                ))
+                                .children(|ui| {
+                                    if let Some(note) = custom_note.as_deref() {
+                                        ui.text(note).font_medium();
+                                    }
+                                    skill_hint(
+                                        ui,
+                                        self.media.row_icons.get(archive_path),
+                                        left.file_hover,
+                                    );
+                                    ui.text(archive_path);
+                                });
+                        }
                         if resp.clicked() {
                             if is_file {
-                                pin_open_file = Some(p.clone());
+                                pin_open_file = Some(archive_path.to_owned());
                             } else {
                                 pin_open_dir = Some(p.clone());
                             }
@@ -1698,6 +1855,7 @@ impl AradForgeApp {
             }
         });
 
+        self.media.row_icons.collect_visible(hovered_icons);
         if let Some(f) = pin_open_file {
             self.navigate_to(&f, 0);
         }
@@ -1834,6 +1992,21 @@ impl AradForgeApp {
                                     .truncate();
                                 }
                             });
+                        if resp.hovered() {
+                            let comment = resolved
+                                .primary_comment_with_pref(prefer_native)
+                                .or_else(|| {
+                                    resolved.native_comments.first().map(|n| n.text.as_str())
+                                });
+                            ui.tooltip_with(&resp, format_args!("[{tag_norm}]"))
+                                .side(Side::Right)
+                                .children(|ui| {
+                                    ui.text(format_args!("[{tag_norm}]")).mono();
+                                    if let Some(comment) = comment {
+                                        ui.text(comment);
+                                    }
+                                });
+                        }
                         menu = ui.context_menu(&resp).children(|ui| {
                             if ui
                                 .menu_item("在当前封包搜索此标签")
@@ -1943,6 +2116,7 @@ mod tests {
             let colors = ["test.str", "test.lst"]
                 .into_iter()
                 .map(|label| file_extension_color(label, dark).unwrap())
+                .chain([folder_color(&theme), tree_note_color(&theme)])
                 .chain((1..=8).map(|rarity| item_rarity_color(rarity, dark).unwrap()));
             for color in colors {
                 for background in [

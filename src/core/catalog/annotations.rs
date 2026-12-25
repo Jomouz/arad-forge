@@ -128,12 +128,40 @@ impl FileNoteSource {
     }
 }
 
+/// Hover behavior shared by the file tree, pinned paths and search results.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileHover {
+    Off,
+    Basic,
+    #[default]
+    Detailed,
+}
+
+impl FileHover {
+    pub const OPTIONS: [(Self, &'static str); 3] = [
+        (Self::Off, "关闭悬浮卡"),
+        (Self::Basic, "仅基本信息"),
+        (Self::Detailed, "含技能说明"),
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Basic => "basic",
+            Self::Detailed => "detailed",
+        }
+    }
+}
+
 /// Left explorer convenience behavior & visibility settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeftConvenienceConfig {
+    pub file_hover: FileHover,
+    pub file_hover_delay_ms: u32,
     pub show_dir_counts: bool,
     pub show_dir_notes: bool,
     pub use_builtin_dir_notes: bool,
+    pub derive_dir_notes: bool,
     pub fold_file_prefixes: bool,
     pub show_file_notes: bool,
     pub file_note_source: FileNoteSource,
@@ -144,9 +172,12 @@ pub struct LeftConvenienceConfig {
 impl Default for LeftConvenienceConfig {
     fn default() -> Self {
         Self {
+            file_hover: FileHover::Detailed,
+            file_hover_delay_ms: 400,
             show_dir_counts: true,
             show_dir_notes: true,
             use_builtin_dir_notes: true,
+            derive_dir_notes: true,
             fold_file_prefixes: true,
             show_file_notes: true,
             file_note_source: FileNoteSource::CustomThenNative,
@@ -156,10 +187,41 @@ impl Default for LeftConvenienceConfig {
     }
 }
 
+/// Language filter for displayed summaries, never for stored comments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SummaryLanguage {
+    #[default]
+    Auto,
+    Chinese,
+    Korean,
+    Bilingual,
+}
+
+impl SummaryLanguage {
+    pub const OPTIONS: [(Self, &'static str); 4] = [
+        (Self::Auto, "自动"),
+        (Self::Chinese, "仅中文"),
+        (Self::Korean, "仅韩文"),
+        (Self::Bilingual, "中韩双语"),
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Chinese => "zh",
+            Self::Korean => "ko",
+            Self::Bilingual => "zh_ko",
+        }
+    }
+}
+
 /// Right inspector & code editor convenience settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RightConvenienceConfig {
     pub show_inlay_bookmarks: bool,
+    pub summary_language: SummaryLanguage,
+    pub bilingual_korean_first: bool,
+    pub show_outline_tooltips: bool,
     pub inlay_max_chars: usize,
     pub show_outline_notes: bool,
     pub outline_note_max_chars: usize,
@@ -178,6 +240,9 @@ impl Default for RightConvenienceConfig {
     fn default() -> Self {
         Self {
             show_inlay_bookmarks: true,
+            summary_language: SummaryLanguage::Auto,
+            bilingual_korean_first: false,
+            show_outline_tooltips: true,
             inlay_max_chars: 36,
             show_outline_notes: true,
             outline_note_max_chars: 22,
@@ -514,6 +579,13 @@ impl AnnotationProfile {
             self.effective_dir_notes()
                 .into_iter()
                 .map(|(k, v, _)| (k, JsonValue::String(v)))
+                // Hidden defaults and inferred titles are explicit preferences too.
+                .chain(
+                    self.dir_notes
+                        .iter()
+                        .filter(|(_, v)| v.is_empty())
+                        .map(|(k, _)| (k.clone(), JsonValue::String(String::new()))),
+                )
                 .collect()
         } else {
             self.dir_notes
@@ -535,10 +607,22 @@ impl AnnotationProfile {
 
         let left_obj = JsonValue::obj(vec![
             (
+                "file_hover",
+                JsonValue::String(self.left.file_hover.key().into()),
+            ),
+            (
+                "file_hover_delay_ms",
+                JsonValue::Number(self.left.file_hover_delay_ms as f64),
+            ),
+            (
                 "show_dir_counts",
                 JsonValue::Bool(self.left.show_dir_counts),
             ),
             ("show_dir_notes", JsonValue::Bool(self.left.show_dir_notes)),
+            (
+                "derive_dir_notes",
+                JsonValue::Bool(self.left.derive_dir_notes),
+            ),
             (
                 "use_builtin_dir_notes",
                 JsonValue::Bool(self.left.use_builtin_dir_notes),
@@ -563,6 +647,18 @@ impl AnnotationProfile {
             (
                 "show_inlay_bookmarks",
                 JsonValue::Bool(self.right.show_inlay_bookmarks),
+            ),
+            (
+                "summary_language",
+                JsonValue::String(self.right.summary_language.key().into()),
+            ),
+            (
+                "bilingual_korean_first",
+                JsonValue::Bool(self.right.bilingual_korean_first),
+            ),
+            (
+                "show_outline_tooltips",
+                JsonValue::Bool(self.right.show_outline_tooltips),
             ),
             (
                 "inlay_max_chars",
@@ -719,10 +815,24 @@ impl AnnotationProfile {
             }
             if let Some(left) = conv.get("left") {
                 summary.updated_convenience = true;
+                prof.left.file_hover = match left.get_str("file_hover") {
+                    Some("off") => FileHover::Off,
+                    Some("basic") => FileHover::Basic,
+                    Some("detailed") => FileHover::Detailed,
+                    _ => prof.left.file_hover,
+                };
+                prof.left.file_hover_delay_ms = left.get_usize_clamped(
+                    "file_hover_delay_ms",
+                    100,
+                    1500,
+                    prof.left.file_hover_delay_ms as usize,
+                ) as u32;
                 prof.left.show_dir_counts =
                     left.get_bool("show_dir_counts", prof.left.show_dir_counts);
                 prof.left.show_dir_notes =
                     left.get_bool("show_dir_notes", prof.left.show_dir_notes);
+                prof.left.derive_dir_notes =
+                    left.get_bool("derive_dir_notes", prof.left.derive_dir_notes);
                 prof.left.use_builtin_dir_notes =
                     left.get_bool("use_builtin_dir_notes", prof.left.use_builtin_dir_notes);
                 prof.left.fold_file_prefixes =
@@ -746,6 +856,25 @@ impl AnnotationProfile {
                 summary.updated_convenience = true;
                 prof.right.show_inlay_bookmarks =
                     right.get_bool("show_inlay_bookmarks", prof.right.show_inlay_bookmarks);
+                prof.right.summary_language = match right.get_str("summary_language") {
+                    Some(key) => SummaryLanguage::OPTIONS
+                        .into_iter()
+                        .map(|(lang, _)| lang)
+                        .find(|lang| lang.key() == key)
+                        .unwrap_or(prof.right.summary_language),
+                    None => match right
+                        .get("chinese_only_summaries")
+                        .and_then(JsonValue::as_bool)
+                    {
+                        Some(true) => SummaryLanguage::Chinese,
+                        Some(false) => SummaryLanguage::Auto,
+                        None => prof.right.summary_language,
+                    },
+                };
+                prof.right.bilingual_korean_first =
+                    right.get_bool("bilingual_korean_first", prof.right.bilingual_korean_first);
+                prof.right.show_outline_tooltips =
+                    right.get_bool("show_outline_tooltips", prof.right.show_outline_tooltips);
                 prof.right.inlay_max_chars =
                     right.get_usize_clamped("inlay_max_chars", 12, 80, prof.right.inlay_max_chars);
                 prof.right.show_outline_notes =
@@ -901,6 +1030,43 @@ mod tests {
                 .as_deref(),
             Some("雪山修炼场 · 自定义备注")
         );
+    }
+
+    #[test]
+    fn partial_import_preserves_hover_and_language_unless_explicitly_changed() {
+        let mut profile = AnnotationProfile::default();
+        profile.left.file_hover = FileHover::Off;
+        profile.right.summary_language = SummaryLanguage::Korean;
+        for replace in [false, true] {
+            for text in [
+                r#"{"convenience":{"left":{"show_file_notes":false},"right":{"show_outline_notes":false}}}"#,
+                r#"{"convenience":{"left":{"file_hover":"future"},"right":{"summary_language":"future"}}}"#,
+            ] {
+                let (after, _) = profile.imported_json(text, replace).unwrap();
+                assert_eq!(after.left.file_hover, FileHover::Off);
+                assert_eq!(after.right.summary_language, SummaryLanguage::Korean);
+            }
+            let (after, _) = profile.imported_json(r#"{"convenience":{"left":{"file_hover":"detailed"},"right":{"chinese_only_summaries":false}}}"#, replace).unwrap();
+            assert_eq!(after.left.file_hover, FileHover::Detailed);
+            assert_eq!(after.right.summary_language, SummaryLanguage::Auto);
+        }
+    }
+
+    #[test]
+    fn export_keeps_hidden_builtin_and_inferred_directory_titles() {
+        let mut profile = AnnotationProfile::default();
+        profile.set_dir_note("character", "");
+        profile
+            .dir_notes
+            .insert("monster/dragon".into(), String::new());
+        let exported = profile.to_export_json_string();
+        let (restored, _) = AnnotationProfile::default()
+            .imported_json(&exported, true)
+            .unwrap();
+        for dir in ["character", "monster/dragon"] {
+            assert!(restored.has_dir_override(dir));
+            assert_eq!(restored.effective_dir_note_ref(dir), None);
+        }
     }
 
     #[test]
