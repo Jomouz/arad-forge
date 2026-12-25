@@ -3,11 +3,12 @@ license = "GPL-3.0-only"
 name = "arad-forge"
 version = "0.1.6"
 edition = "2024"
+repository = "https://github.com/shoval-dev/arad-forge"
 description = "Desktop workbench and automation tools for DNF PVF and NPK archives"
 
 [features]
 default = ["gui"]
-gui = ["dep:cpui", "dep:cpui-render", "dep:serde", "dep:serde_json"]
+gui = ["dep:cpui", "dep:cpui-render", "dep:serde", "dep:serde_json", "dep:windows-sys"]
 
 [dependencies]
 aes = "0.8"
@@ -30,6 +31,9 @@ quick-xml = "0.42"
 tempfile = "3"
 serde = { version = "1", features = ["derive", "rc"], optional = true }
 serde_json = { version = "1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

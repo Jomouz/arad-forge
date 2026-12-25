@@ -22,12 +22,22 @@ fn main() {
 fn embed_about_profile() {
     use std::{env, fs, path::PathBuf};
 
-    const AVATAR: &str = "assets/about-avatar.png";
-    println!("cargo:rerun-if-changed={AVATAR}");
+    const PROFILE: &str = "assets/about-author.local.txt";
+    // Watch the directory when the optional profile does not exist, so creating
+    // it triggers a rebuild without making every clean checkout perpetually dirty.
+    let path = std::path::Path::new(PROFILE);
+    println!(
+        "cargo:rerun-if-changed={}",
+        if path.exists() { PROFILE } else { "assets" }
+    );
+    let profile = match fs::read_to_string(path) {
+        Ok(text) => text.lines().take(2).collect::<Vec<_>>().join("\n"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => panic!("failed to read the About profile: {err}"),
+    };
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("missing Cargo output directory"));
-    fs::write(out_dir.join("about-author.txt"), "AradForge\n")
-        .expect("failed to embed the public project name");
-    fs::copy(AVATAR, out_dir.join("about-avatar.png")).expect("failed to embed the public avatar");
+    fs::write(out_dir.join("about-author.txt"), profile)
+        .expect("failed to embed the About profile");
 }
 
 fn embed_git_revision() {

@@ -25,7 +25,12 @@ jobs:
           toolchain: stable-x86_64-pc-windows-msvc
       - name: Build GUI
         shell: pwsh
+        env:
+          ABOUT_AUTHOR: ${{ vars.ARAD_FORGE_ABOUT_AUTHOR }}
         run: |
+          if ($env:ABOUT_AUTHOR) {
+            Set-Content -LiteralPath assets/about-author.local.txt -Value $env:ABOUT_AUTHOR -Encoding utf8
+          }
           cargo build --release --locked --bin arad-forge
           if ($LASTEXITCODE -ne 0) { throw "GUI build failed" }
       - name: Stage GUI files
