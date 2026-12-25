@@ -3225,19 +3225,35 @@ fn offscreen_ai_dialog_controls_stay_inside_panel() {
 
 #[test]
 fn offscreen_about_fields_and_copy_across_themes() {
+    check_about_layout(false, 1.5);
+    check_about_layout(true, 1.0);
+}
+
+fn check_about_layout(compact_ui: bool, scale: f32) {
+    let repository = env!("CARGO_PKG_REPOSITORY");
+    let links = [
+        (repository, ""),
+        ("GPL-3.0-only", "/blob/HEAD/LICENSE"),
+        ("提交 Issue", "/issues/new"),
+        ("贡献指南", "/blob/HEAD/CONTRIBUTING.md"),
+        ("贡献者名单", "/graphs/contributors"),
+    ];
     let mut fields = vec![
+        "项目地址",
+        "开源许可",
+        "阿拉德锻炉",
         "PVF / NPK 资源编辑器",
         "版本",
         env!("CARGO_PKG_VERSION"),
         "特别感谢",
-        "拾君",
-        "感谢你使用 AradForge！",
+        "拾君，以及每一位提交代码、完善文档或反馈问题的朋友。",
         "关闭",
     ];
     if let Some(revision) = option_env!("ARAD_FORGE_GIT_REVISION") {
         fields.extend(["构建", revision]);
         fields.extend(option_env!("ARAD_FORGE_GIT_BRANCH"));
     }
+    fields.extend(links.map(|(label, _)| label));
     let profile = std::str::from_utf8(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/about-author.txt"
@@ -3256,10 +3272,11 @@ fn offscreen_about_fields_and_copy_across_themes() {
         fields.extend([email, "复制邮箱"]);
     }
 
-    let mut target = Offscreen::new(960.0, 620.0, 1.5).expect("offscreen");
+    let mut target = Offscreen::new(960.0, 620.0, scale).expect("offscreen");
     for &theme_id in &ThemeId::ALL {
         let mut app = AradForgeApp::with_prefs(UserPrefs {
             theme_id: theme_id.id_str().to_owned(),
+            compact_ui,
             ..Default::default()
         });
         let mut ctx = Context::new(app.current_cpui_theme());
@@ -3298,20 +3315,32 @@ fn offscreen_about_fields_and_copy_across_themes() {
                 "{theme_id:?} missing About field inside dialog: {label}"
             );
         }
-        if let Some(email) = email {
-            let bounds = tree
-                .nodes
-                .iter()
-                .find_map(|(_, node)| {
-                    (node.label() == Some("复制邮箱"))
-                        .then(|| node.bounds())
-                        .flatten()
-                })
-                .expect("copy button bounds");
-            ctx.input.pointer = Some((
-                ((bounds.x0 + bounds.x1) / 2.0) as f32,
-                ((bounds.y0 + bounds.y1) / 2.0) as f32,
-            ));
+        let title = control_bounds(&ctx, "阿拉德锻炉").unwrap();
+        let version = control_bounds(&ctx, "版本").unwrap();
+        assert!(title.x1 < version.x0 && version.y0 < title.y1 && version.y1 > title.y0);
+        let labels =
+            ["项目地址", "开源许可", "特别感谢"].map(|label| control_bounds(&ctx, label).unwrap());
+        let [project, license, credits] = labels;
+        assert!(labels.iter().all(|r| (r.x0 - project.x0).abs() <= 1.0));
+        assert!(project.y1 <= license.y0 && license.y1 <= credits.y0);
+        assert!(((license.y0 - project.y0) - (credits.y0 - license.y0)).abs() <= 1.0);
+        let buttons = ["提交 Issue", "贡献指南", "贡献者名单", "关闭"]
+            .map(|label| control_bounds(&ctx, label).unwrap());
+        assert!(
+            buttons
+                .windows(2)
+                .all(|pair| pair[0].x1 <= pair[1].x0 && (pair[0].y0 - pair[1].y0).abs() <= 1.0)
+        );
+        if email.is_none() {
+            assert!(control_bounds(&ctx, "复制邮箱").is_none());
+        }
+        let actions = links
+            .into_iter()
+            .map(|(label, path)| (label, format!("{repository}{path}")))
+            .chain(email.map(|email| ("复制邮箱", email.to_owned())));
+        // Offscreen apps copy links instead of launching a system browser.
+        for (label, expected) in actions {
+            point_at(&mut ctx, label);
             ctx.frame(&mut target, &mut app);
             ctx.input.pressed = true;
             ctx.input.down = true;
@@ -3320,14 +3349,8 @@ fn offscreen_about_fields_and_copy_across_themes() {
             ctx.input.released = true;
             let frame = ctx.frame(&mut target, &mut app);
             assert!(
-                frame.clipboard.as_deref() == Some(email),
-                "{theme_id:?}: copy button did not copy the embedded address"
-            );
-        } else {
-            assert!(
-                tree.nodes
-                    .iter()
-                    .all(|(_, node)| node.label() != Some("复制邮箱"))
+                frame.clipboard.as_deref() == Some(expected.as_str()),
+                "{theme_id:?}: unexpected clipboard for {label}"
             );
         }
     }
