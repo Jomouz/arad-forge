@@ -12,6 +12,8 @@ use super::dict::{MAX_PLAIN_TEXT_BYTES, extract_path_ext, is_classic_script_magi
 use super::tags::{NativeComment, normalize_tag};
 use crate::core::archive::Source;
 use crate::core::archive::nkpi::decompiler::is_nkpi_script;
+use crate::core::script::syntax::{TokenKind, visit_line};
+use crate::core::text::TextEncoding;
 use crate::core::text::mixed::decode_text_fast;
 
 /// Per-archive tag index: version key, all tags present in this archive, and native comments
@@ -96,7 +98,11 @@ impl ArchiveTagIndex {
                         pack.with_file_data(idx, scratch, |raw| {
                             let text = decode_text_fast(&lower, raw, codec);
                             let ext = extract_path_ext(&lower).unwrap_or("other");
-                            harvest_text_tags_and_comments(&text, ext)
+                            harvest_text_tags_and_comments(
+                                &text,
+                                ext,
+                                codec.base == TextEncoding::JP || codec.comment == TextEncoding::JP,
+                            )
                         })
                     })
                     .reduce(|| (HashSet::new(), HashMap::new()), merge_harvest_maps);
@@ -121,7 +127,11 @@ impl ArchiveTagIndex {
                         }
                         let text = decode_text_fast(&e.path_lower, &raw, codec);
                         let ext = extract_path_ext(&e.path_lower).unwrap_or("other");
-                        Some(harvest_text_tags_and_comments(&text, ext))
+                        Some(harvest_text_tags_and_comments(
+                            &text,
+                            ext,
+                            codec.base == TextEncoding::JP || codec.comment == TextEncoding::JP,
+                        ))
                     })
                     .reduce(|| (HashSet::new(), HashMap::new()), merge_harvest_maps);
                 finalize_harvest(version_key, tag_set, comment_counts)
@@ -344,9 +354,46 @@ fn collect_nkpi_pool_w_tags(
     });
 }
 
-type HarvestMap = HashMap<(String, String), HashMap<String, usize>>;
+#[derive(Default, Clone, Copy)]
+struct CommentCount {
+    total: usize,
+    with_japanese_context: usize,
+}
 
-fn harvest_text_tags_and_comments(text: &str, ext: &str) -> (HashSet<String>, HarvestMap) {
+impl CommentCount {
+    fn merge(&mut self, other: Self) {
+        self.total += other.total;
+        self.with_japanese_context += other.with_japanese_context;
+    }
+}
+
+type CommentCounts = HashMap<String, CommentCount>;
+type HarvestMap = HashMap<(String, String), CommentCounts>;
+
+// Keep harvesting line-local: an unmatched backtick in a legacy example must
+// not hide unrelated tags below it. Ignore // inside a quoted operand.
+fn native_inline_comment(rest: &str) -> Option<&str> {
+    let (before, note) = rest.split_once("//")?;
+    if !before.contains('`') {
+        return Some(note);
+    }
+    let mut comment = None;
+    let Ok(open) = visit_line(rest, false, |token| {
+        if token.kind == TokenKind::Comment {
+            comment = Some(&rest[token.range.start + 2..]);
+        }
+        Ok::<_, std::convert::Infallible>(())
+    });
+    // Some legacy templates omit a closing backtick before a tab-aligned
+    // annotation. Don't apply this recovery to URLs or balanced literals.
+    comment.or_else(|| (open && before.ends_with('\t') && !note.contains('`')).then_some(note))
+}
+
+fn harvest_text_tags_and_comments(
+    text: &str,
+    ext: &str,
+    japanese_codec: bool,
+) -> (HashSet<String>, HarvestMap) {
     let mut tags: HashSet<String> = HashSet::new();
     let mut comments: HarvestMap = HashMap::new();
     let mut prev_comment: Option<&str> = None;
@@ -374,30 +421,50 @@ fn harvest_text_tags_and_comments(text: &str, ext: &str) -> (HashSet<String>, Ha
             if !norm.is_empty() {
                 tags.insert(norm.clone());
                 // 1) Inline comment on the same line: `[tag] ... // comment`
-                let rest = &trimmed[raw_tag.len()..];
-                if let Some(pos) = rest.find("//") {
-                    let inline = rest[pos + 2..].trim();
+                if let Some(inline) = native_inline_comment(&trimmed[raw_tag.len()..]) {
+                    let inline = inline.trim();
                     if is_useful_native_comment(inline) {
-                        *comments
+                        comments
                             .entry((ext.to_owned(), norm.clone()))
                             .or_default()
                             .entry(inline.to_owned())
-                            .or_insert(0) += 1;
+                            .or_default()
+                            .total += 1;
                     }
                 }
                 // 2) Preceding comment-only line: `// comment`
                 if let Some(prev) = prev_comment {
-                    *comments
+                    comments
                         .entry((ext.to_owned(), norm))
                         .or_default()
                         .entry(prev.to_owned())
-                        .or_insert(0) += 1;
+                        .or_default()
+                        .total += 1;
                 }
             }
         }
         prev_comment = None;
     }
 
+    // Use only nearby native comments as evidence, not script literals, the
+    // archive locale alone, or half-width kana from a misdecoded byte stream.
+    if japanese_codec {
+        let mut kana = 0;
+        let mut hangul = false;
+        for ch in comments
+            .values()
+            .flat_map(|map| map.keys())
+            .flat_map(|s| s.chars())
+        {
+            kana += usize::from(matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ'));
+            hangul |= cjk_script(ch) == Some(Script::Hangul);
+        }
+        if kana >= 2 && !hangul {
+            for count in comments.values_mut().flat_map(|map| map.values_mut()) {
+                count.with_japanese_context = count.total;
+            }
+        }
+    }
     (tags, comments)
 }
 
@@ -409,7 +476,7 @@ fn merge_harvest_maps(
     for (key, map) in b.1 {
         let entry = a.1.entry(key).or_default();
         for (text, cnt) in map {
-            *entry.entry(text).or_insert(0) += cnt;
+            entry.entry(text).or_default().merge(cnt);
         }
     }
     a
@@ -423,14 +490,14 @@ fn finalize_harvest(
     let mut present_tags: Vec<String> = tag_set.into_iter().collect();
     present_tags.sort_unstable();
 
-    let mut global_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut global_counts: HashMap<String, CommentCounts> = HashMap::new();
     let mut native_comments_by_ext: HashMap<(String, String), Vec<NativeComment>> =
         HashMap::with_capacity(comment_counts.len());
 
     for ((ext, tag), map) in comment_counts {
         let g = global_counts.entry(tag.clone()).or_default();
         for (text, cnt) in &map {
-            *g.entry(text.clone()).or_insert(0) += *cnt;
+            g.entry(text.clone()).or_default().merge(*cnt);
         }
         let items = top_native_comments(map);
         if !items.is_empty() {
@@ -455,13 +522,20 @@ fn finalize_harvest(
     }
 }
 
-fn top_native_comments(map: HashMap<String, usize>) -> Vec<NativeComment> {
+fn top_native_comments(map: CommentCounts) -> Vec<NativeComment> {
     let mut items: Vec<NativeComment> = map
         .into_iter()
         .map(|(text, count)| NativeComment {
-            lang: classify_comment_lang(&text),
+            lang: match classify_comment_lang(&text) {
+                "中" if count.with_japanese_context == count.total
+                    && TextEncoding::JP.can_encode(&text) =>
+                {
+                    "日"
+                }
+                lang => lang,
+            },
             text,
-            count,
+            count: count.total,
         })
         .collect();
     // Prioritize original Korean Neople developer comments (`"韩"`), then frequency.
@@ -573,4 +647,48 @@ fn comment_language_uses_letters_not_shared_punctuation() {
     }
     assert!(!is_foreign_script_name("攻击・防御"));
     assert!(is_foreign_script_name("ｽｷﾙ効果"));
+}
+
+#[test]
+fn legacy_unclosed_operand_keeps_tab_aligned_notes_only() {
+    assert_eq!(
+        native_inline_comment(" `file.ani\t\t// 설명"),
+        Some(" 설명")
+    );
+    assert_eq!(native_inline_comment(" `a\t\t// 説明`"), None);
+    assert_eq!(native_inline_comment(" `https://かな"), None);
+    assert_eq!(
+        native_inline_comment(" `https://かな` // 说明"),
+        Some(" 说明")
+    );
+}
+
+#[test]
+fn han_comments_need_consistent_japanese_context() {
+    let harvest = |text: &str, jp| harvest_text_tags_and_comments(text, "equ", jp);
+    let lang = |(_, counts)| {
+        finalize_harvest(String::new(), HashSet::new(), counts).native_comments["power"][0].lang
+    };
+    let text = "[power] // 攻撃力\n[cost] // スキルの消費";
+    assert_eq!(lang(harvest(text, true)), "日");
+    assert_eq!(lang(harvest(text, false)), "中");
+    for ambiguous in [
+        "[power] // 攻撃力",
+        "[power] `かな` // 攻撃力",
+        "[power] `// かな` // 攻撃力",
+        "[power] // 攻撃力\n[cost] `// かな`",
+        "[text] `unfinished\n[power] // 攻撃力",
+        "[power] // 攻撃力\n[cost] // ｽｷﾙ",
+        "[power] // 攻撃力\n[cost] // スキル\n[test] // 공격력",
+        "[power] // 攻击力\n[cost] // スキル",
+    ] {
+        assert_eq!(lang(harvest(ambiguous, true)), "中", "{ambiguous}");
+    }
+    assert_eq!(
+        lang(merge_harvest_maps(
+            harvest(text, true),
+            harvest("[power] // 攻撃力", true)
+        )),
+        "中"
+    );
 }
