@@ -696,7 +696,7 @@ impl LegacyArchive {
             return None;
         }
         extract_plain_text_script_name_at(path, data, self.text_codec(), |id, key| {
-            self.lookup_string_link(id, key)
+            self.string_view().lookup_title(id, key)
         })
     }
 
@@ -713,6 +713,10 @@ impl LegacyArchive {
     }
 
     pub(crate) fn lookup_string_link(&self, id: i32, key: &str) -> Option<String> {
+        self.string_view().lookup_str_opt(id, key)
+    }
+
+    fn string_view(&self) -> &StringView {
         let strings = self.strings.get_or_init(|| {
             // Search and index workers can wait on this cache, so its initializer
             // cannot dispatch work to the same pool.
@@ -750,7 +754,7 @@ impl LegacyArchive {
             });
             LegacyStrings { view, paths }
         });
-        strings.view.lookup_str_opt(id, key)
+        &strings.view
     }
 
     pub const fn supports_tree_ops(&self) -> bool {
@@ -1509,13 +1513,13 @@ impl LegacyArchive {
                     None
                 };
                 let matcher = KeywordMatcher::new(&req.keyword, req.start_match, req.use_like);
-                let mut hits: Vec<SearchHit> = self
+                let hits: Vec<SearchHit> = self
                     .entries
                     .par_iter()
+                    .take_any_while(|_| !scope.is_cancelled())
                     .filter_map(|e| {
                         if !visible(e)
                             || !scope.accepts_path(&e.path_lower)
-                            || scope.is_cancelled()
                             || t0.elapsed() > DEFAULT_BUDGET
                         {
                             return None;
@@ -1596,13 +1600,13 @@ impl LegacyArchive {
                         })
                     })
                     .collect();
-                hits.sort_by(|a, b| a.path.cmp(&b.path));
-                scope.page(
-                    hits.into_iter(),
+                super::search::finalize_hits(
+                    hits,
                     limit,
                     t0.elapsed() > DEFAULT_BUDGET,
                     t0,
                     0,
+                    scope,
                 )
             }
             SearchKind::Path => {
@@ -1610,6 +1614,7 @@ impl LegacyArchive {
                 let hits = self
                     .entries
                     .iter()
+                    .take_while(|_| !scope.is_cancelled())
                     .filter(|e| {
                         visible(e)
                             && e.path_lower.contains(&kw_lower)

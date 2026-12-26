@@ -6,6 +6,7 @@ use crate::core::catalog::dict::is_plain_script_ext;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -25,6 +26,9 @@ use crate::core::script::syntax::{
 };
 use crate::core::text::mixed::{GBK_MARKER_STR, TextCodec, decode_text_fast};
 use crate::core::text::search::KeywordMatcher;
+
+#[cfg(test)]
+pub(crate) mod timing;
 
 pub(super) const DEFAULT_BUDGET: Duration = Duration::from_secs(60);
 use crate::core::catalog::dict::MAX_PLAIN_TEXT_BYTES;
@@ -53,6 +57,116 @@ pub struct SearchOutcome {
     pub elapsed_ms: u128,
     pub matched_strings: usize,
     pub message: String,
+}
+
+impl SearchOutcome {
+    pub(super) fn cancelled(started: Instant) -> Self {
+        Self {
+            hits: Vec::new(),
+            truncated: false,
+            timed_out: false,
+            elapsed_ms: started.elapsed().as_millis(),
+            matched_strings: 0,
+            message: String::new(),
+        }
+    }
+}
+
+/// One active builder. Never hold the state mutex during I/O. Cancellation is
+/// per request, so a waiter must be able to leave an unrelated build running.
+#[derive(Debug, Default)]
+pub(super) struct BuildGate {
+    busy: Mutex<bool>,
+    ready: Condvar,
+}
+
+pub(super) struct BuildPermit<'a>(&'a BuildGate);
+
+impl BuildGate {
+    pub(super) fn enter(&self, cancel: SearchCancel<'_>) -> Result<BuildPermit<'_>, ()> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy {
+            cancel.check()?;
+            busy = if cancel.0.is_some() {
+                self.ready
+                    .wait_timeout(busy, Duration::from_millis(4))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                self.ready.wait(busy).unwrap_or_else(|e| e.into_inner())
+            };
+        }
+        *busy = true;
+        drop(busy);
+        // If cancellation raced the wakeup, pass the permit to another waiter.
+        let permit = BuildPermit(self);
+        cancel.check()?;
+        Ok(permit)
+    }
+}
+
+impl Drop for BuildPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.ready.notify_one();
+    }
+}
+
+/// Share only successful builds. A cancelled builder releases the lock for the next
+/// caller, and hot reads never lock. Do not re-enter the same cache from `build`.
+#[derive(Debug)]
+pub(super) struct RetryCache<T> {
+    value: OnceLock<T>,
+    builder: BuildGate,
+}
+
+impl<T> RetryCache<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            value: OnceLock::new(),
+            builder: BuildGate::default(),
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<&T> {
+        self.value.get()
+    }
+
+    pub(super) fn take(&mut self) -> Option<T> {
+        self.value.take()
+    }
+
+    pub(super) fn get_or_try_init(
+        &self,
+        cancel: SearchCancel<'_>,
+        build: impl FnOnce() -> Result<T, ()>,
+    ) -> Result<&T, ()> {
+        if let Some(value) = self.get() {
+            return Ok(value);
+        }
+        let _guard = self.builder.enter(cancel)?;
+        if let Some(value) = self.get() {
+            return Ok(value);
+        }
+        let value = build()?;
+        cancel.check()?;
+        Ok(self.value.get_or_init(|| value))
+    }
+}
+
+/// Cancelled lazy initializers must not publish a partial cache.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SearchCancel<'a>(pub Option<&'a AtomicBool>);
+
+impl SearchCancel<'_> {
+    #[inline]
+    pub fn is_cancelled(self) -> bool {
+        self.0.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    pub fn check(self) -> Result<(), ()> {
+        if self.is_cancelled() { Err(()) } else { Ok(()) }
+    }
 }
 
 type PathFilter<'a> = &'a (dyn Fn(&str) -> bool + Sync);
@@ -86,7 +200,7 @@ impl SearchScope<'_> {
 
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        SearchCancel(self.cancel).is_cancelled()
     }
 
     pub fn needs_solid_names(&self) -> bool {
@@ -160,21 +274,21 @@ impl SearchScope<'_> {
             });
             return hits;
         }
+        // Keep cancellation local to each chunk. Yield matches directly to
+        // Rayon's collector, without an intermediate Vec or a shared stop flag.
         const CHUNK_SIZE: usize = 16_384;
-        let row_count = index.row_count();
-        (0..row_count.div_ceil(CHUNK_SIZE))
+        let rows = index.row_count();
+        (0..rows.div_ceil(CHUNK_SIZE))
             .into_par_iter()
             .flat_map_iter(|chunk| {
                 let start = chunk * CHUNK_SIZE;
-                let end = (start + CHUNK_SIZE).min(row_count);
                 let mut path = String::with_capacity(128);
-                (start..end)
+                (start..start.saturating_add(CHUNK_SIZE).min(rows))
                     .take_while(|_| !self.is_cancelled())
-                    .filter_map(|row| {
+                    .filter_map(move |row| {
                         index.write_path(row, &mut path);
                         hit(row, &path)
                     })
-                    .collect::<Vec<_>>()
             })
             .collect()
     }
@@ -187,15 +301,22 @@ impl SearchScope<'_> {
         started: Instant,
         matched_strings: usize,
     ) -> SearchOutcome {
+        if self.is_cancelled() {
+            return SearchOutcome::cancelled(started);
+        }
         let limit = if self.unpaged { usize::MAX - 1 } else { limit };
         let mut hits: Vec<_> = if let Some(filter) = self.name_filter {
-            hits.filter(|hit| filter(&hit.path, hit.name.as_deref()))
+            hits.take_while(|_| !self.is_cancelled())
+                .filter(|hit| filter(&hit.path, hit.name.as_deref()))
                 .skip(self.offset)
                 .take(limit + 1)
                 .collect()
         } else {
             hits.skip(self.offset).take(limit + 1).collect()
         };
+        if self.is_cancelled() {
+            return SearchOutcome::cancelled(started);
+        }
         let truncated = timed_out || hits.len() > limit;
         hits.truncate(limit);
         SearchOutcome {
@@ -1096,7 +1217,7 @@ fn integer_candidate(data: &[u8], num: i32, script: bool) -> bool {
     false
 }
 
-fn finalize_hits(
+pub(super) fn finalize_hits(
     mut hits: Vec<SearchHit>,
     limit: usize,
     timed_out: bool,
@@ -1104,11 +1225,27 @@ fn finalize_hits(
     matched_strings: usize,
     scope: SearchScope<'_>,
 ) -> SearchOutcome {
-    if scope.is_cancelled() {
-        hits.clear();
-    } else {
-        hits.sort_by(|a, b| a.path.cmp(&b.path));
+    // Large path queries can own hundreds of thousands of individually allocated
+    // strings. Keep stable order for duplicate paths; never change the comparator
+    // mid-sort if a cancellation arrives.
+    const PARALLEL_HITS: usize = 32 * 1024;
+    if !scope.is_cancelled() {
+        #[cfg(test)]
+        timing::mark("sort");
+        if hits.len() >= PARALLEL_HITS {
+            hits.par_sort_by(|a, b| a.path.cmp(&b.path));
+        } else {
+            hits.sort_by(|a, b| a.path.cmp(&b.path));
+        }
     }
+    if scope.is_cancelled() && hits.len() >= PARALLEL_HITS {
+        #[cfg(test)]
+        timing::mark("parallel_drop");
+        hits.into_par_iter().for_each(drop);
+        return SearchOutcome::cancelled(started);
+    }
+    #[cfg(test)]
+    timing::mark("page_drop");
     scope.page(hits.into_iter(), limit, timed_out, started, matched_strings)
 }
 
@@ -1457,11 +1594,14 @@ pub(crate) fn search_classic_scoped(
                 return finalize_hits(hits, limit, false, t0, 0, scope);
             }
             matches.sort_by(|a, b| a.0.cmp(&b.0));
-            let hits = matches.into_iter().map(|(path, idx)| SearchHit {
-                path,
-                name: pack.get_name_by_idx(idx),
-                size: pack.files[idx].data_len,
-            });
+            let hits = matches
+                .into_iter()
+                .take_while(|_| !scope.is_cancelled())
+                .map(|(path, idx)| SearchHit {
+                    path,
+                    name: pack.get_name_by_idx(idx),
+                    size: pack.files[idx].data_len,
+                });
             scope.page(hits, limit, false, t0, 0)
         }
     }
@@ -1469,7 +1609,6 @@ pub(crate) fn search_classic_scoped(
 
 /// Entry descriptor passed to the shared NKPI / Protected solid-group search engine.
 pub(crate) struct SolidEntryRef<'a> {
-    pub path: String,
     pub offset: usize,
     pub size: usize,
     pub edited: Option<&'a [u8]>,
@@ -1478,12 +1617,12 @@ pub(crate) struct SolidEntryRef<'a> {
 
 /// Shared parallel search across NKPI and Segmented-Protected solid groups.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn search_nkpi_groups<'a, G, B, R>(
+pub(crate) fn search_nkpi_groups<'a, B, R>(
     query: &super::source::SearchRequest,
     search_paths: impl Fn(&KeywordMatcher, &SearchScope<'_>) -> Vec<SearchHit>,
     scan_string_pool: impl FnOnce(&KeywordMatcher) -> HashSet<i32>,
-    groups: &[G],
-    group_entries: impl Fn(&G) -> (usize, Vec<SolidEntryRef<'a>>) + Sync,
+    groups: &[(usize, Vec<usize>)],
+    entry_at: impl Fn(usize, &mut String) -> SolidEntryRef<'a> + Sync,
     read_group_body: B,
     resolve_string: R,
     resolve_link: Option<SyncLinkResolver<'_>>,
@@ -1491,20 +1630,28 @@ pub(crate) fn search_nkpi_groups<'a, G, B, R>(
     scope: SearchScope<'_>,
 ) -> SearchOutcome
 where
-    G: Sync,
     B: Fn(usize) -> Option<Vec<u8>> + Sync,
     R: Fn(i32) -> String + Sync,
 {
+    // The caller owns the candidate vectors and releases them after this
+    // function returns, including the early cancellation and path branches.
+    #[cfg(test)]
+    let _return = timing::MarkOnReturn("candidate_drop");
     let kind = query.kind;
     let keyword = &query.keyword;
     let max = query.max;
     let t0 = scope.started.unwrap_or_else(Instant::now);
     let limit = search_limit(max);
+    if scope.is_cancelled() {
+        return scope.page(std::iter::empty(), limit, false, t0, 0);
+    }
     let path_matcher = (kind == SearchKind::Path)
         .then(|| KeywordMatcher::new(keyword, query.start_match, query.use_like));
     if let Some(pm) = &path_matcher
         && !scope.needs_solid_names()
     {
+        #[cfg(test)]
+        timing::mark("path_scan_collect");
         let hits = search_paths(pm, &scope);
         return finalize_hits(hits, limit, false, t0, 0, scope);
     }
@@ -1550,9 +1697,11 @@ where
 
     let incomplete = AtomicBool::new(false);
     let timed_out = AtomicBool::new(false);
+    #[cfg(test)]
+    timing::mark("group_scan_collect");
     let hits: Vec<SearchHit> = groups
         .par_iter()
-        .flat_map_iter(|g| {
+        .flat_map_iter(|(group_idx, rows)| {
             if timed_out.load(Ordering::Relaxed) || scope.is_cancelled() {
                 return Vec::new();
             }
@@ -1560,13 +1709,14 @@ where
                 timed_out.store(true, Ordering::Relaxed);
                 return Vec::new();
             }
-            let (group_idx, items) = group_entries(g);
+            // Avoid allocating a path and descriptor per candidate before the first cancellation check.
+            let mut path = String::with_capacity(128);
             // Resolve exclusions from the current group, not by re-opening each
             // individual hit through the random access cache. Path-only hits on
             // unnamed files and edited entries need no group inflation at all.
             let body = std::cell::OnceCell::new();
             let mut local = Vec::new();
-            for (index, item) in items.into_iter().enumerate() {
+            for (index, &row) in rows.iter().enumerate() {
                 if scope.is_cancelled() || timed_out.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1575,10 +1725,9 @@ where
                     timed_out.store(true, Ordering::Relaxed);
                     break;
                 }
-                if path_matcher
-                    .as_ref()
-                    .is_some_and(|pm| !pm.matches(&item.path))
-                    || !scope.accepts_path(&item.path)
+                let item = entry_at(row, &mut path);
+                if path_matcher.as_ref().is_some_and(|pm| !pm.matches(&path))
+                    || !scope.accepts_path(&path)
                 {
                     continue;
                 }
@@ -1589,16 +1738,16 @@ where
                     if kind == SearchKind::String
                         && matched_strings == 0
                         && (item.data_type != Some(3)
-                            || item.path.ends_with(".str")
-                            || item.path.ends_with(".lst"))
+                            || path.ends_with(".str")
+                            || path.ends_with(".lst"))
                     {
                         continue;
                     }
                 }
                 let need_name = (kind == SearchKind::Name
-                    || scope.needs_solid_names() && is_named_script_ext(&item.path))
+                    || scope.needs_solid_names() && is_named_script_ext(&path))
                     && item.size != 0
-                    && super::script_name::solid_has_title(&item.path, item.data_type)
+                    && super::script_name::solid_has_title(&path, item.data_type)
                     && (item.data_type != Some(3) || item.size <= MAX_PLAIN_TEXT_BYTES);
                 let data = if matches!(kind, SearchKind::Path | SearchKind::Name) && !need_name {
                     &[][..]
@@ -1606,7 +1755,7 @@ where
                     bytes
                 } else {
                     let bytes = body
-                        .get_or_init(|| read_group_body(group_idx))
+                        .get_or_init(|| read_group_body(*group_idx))
                         .as_ref()
                         .and_then(|bytes| {
                             bytes.get(item.offset..item.offset.checked_add(item.size)?)
@@ -1617,14 +1766,17 @@ where
                     };
                     bytes
                 };
+                if scope.is_cancelled() {
+                    break;
+                }
                 let name = if matches!(kind, SearchKind::Path | SearchKind::Name) {
                     // Even filename hits need the title for exclusions. Only the
                     // explorer opts into leaf matching; the API searches titles.
                     let name = need_name
-                        .then(|| entry_name(&item.path, data, item.data_type))
+                        .then(|| entry_name(&path, data, item.data_type))
                         .flatten();
                     if kind == SearchKind::Name
-                        && !scope.matches_name(&matcher, &item.path, name.as_deref())
+                        && !scope.matches_name(&matcher, &path, name.as_deref())
                     {
                         continue;
                     }
@@ -1635,15 +1787,15 @@ where
                     }
                     let matched = if item.data_type == Some(3) {
                         if kind == SearchKind::Script
-                            && (script_query.tag().is_none() || !item.path.ends_with(".nut"))
+                            && (script_query.tag().is_none() || !path.ends_with(".nut"))
                         {
                             let (decoded, _) = encoding_rs::UTF_16LE.decode_with_bom_removal(data);
                             let clean = decoded.trim_end_matches('\0');
                             script_matches_with_links(clean, keyword, &matcher, resolve_link)
                                 .then_some(None)
                         } else if kind == SearchKind::String
-                            && !item.path.ends_with(".str")
-                            && !item.path.ends_with(".lst")
+                            && !path.ends_with(".str")
+                            && !path.ends_with(".lst")
                         {
                             let (decoded, _) = encoding_rs::UTF_16LE.decode_with_bom_removal(data);
                             let clean = decoded.trim_end_matches('\0');
@@ -1723,12 +1875,12 @@ where
                     let Some(name) = matched else { continue };
                     name.or_else(|| {
                         need_name
-                            .then(|| entry_name(&item.path, data, item.data_type))
+                            .then(|| entry_name(&path, data, item.data_type))
                             .flatten()
                     })
                 };
                 local.push(SearchHit {
-                    path: item.path,
+                    path: path.clone(),
                     name,
                     size: item.size,
                 });
@@ -1745,6 +1897,9 @@ where
         matched_strings,
         scope,
     );
+    if scope.is_cancelled() {
+        return SearchOutcome::cancelled(t0);
+    }
     if incomplete.load(Ordering::Relaxed) {
         out.truncated = true;
         out.message = "部分压缩组或条目无法读取，搜索结果不完整".into();
@@ -1759,6 +1914,45 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_cache_publishes_once_after_cancellation_and_can_be_cleared() {
+        use std::sync::{Barrier, atomic::AtomicUsize};
+        let mut cache = RetryCache::new();
+        assert_eq!(
+            cache.get_or_try_init(Default::default(), || Err(())),
+            Err(())
+        );
+        assert!(cache.get().is_none());
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            cache.get_or_try_init(SearchCancel(Some(&cancelled)), || {
+                cancelled.store(true, Ordering::Relaxed);
+                Ok(10)
+            }),
+            Err(())
+        );
+        assert!(cache.get().is_none());
+        let calls = AtomicUsize::new(0);
+        let start = Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    let value = cache.get_or_try_init(Default::default(), || {
+                        Ok(calls.fetch_add(1, Ordering::Relaxed))
+                    });
+                    assert_eq!(value, Ok(&0));
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.take(), Some(0));
+        assert_eq!(
+            cache.get_or_try_init(Default::default(), || Ok(42)),
+            Ok(&42)
+        );
+    }
 
     #[test]
     fn integer_search_does_not_interpret_float_bits_as_values() {
@@ -1803,6 +1997,88 @@ mod tests {
     }
 
     #[test]
+    fn large_search_pages_keep_duplicate_order_and_cancel_cleanly() {
+        let hits = || {
+            (0..40_000)
+                .map(|size| SearchHit {
+                    path: if size % 2 == 0 { "b" } else { "a" }.into(),
+                    name: None,
+                    size,
+                })
+                .collect()
+        };
+        let scope = SearchScope {
+            offset: 19_998,
+            ..Default::default()
+        };
+        let page = finalize_hits(hits(), 4, false, Instant::now(), 0, scope);
+        assert!(page.truncated);
+        assert_eq!(
+            page.hits.iter().map(|h| h.size).collect::<Vec<_>>(),
+            [39_997, 39_999, 0, 2]
+        );
+        let flag = AtomicBool::new(true);
+        let cancelled = finalize_hits(
+            hits(),
+            4,
+            false,
+            Instant::now(),
+            0,
+            SearchScope {
+                cancel: Some(&flag),
+                ..scope
+            },
+        );
+        assert!(cancelled.hits.is_empty() && !cancelled.truncated);
+    }
+
+    #[test]
+    fn cancellation_during_streaming_page_discards_earlier_matches() {
+        let flag = AtomicBool::new(false);
+        let scope = SearchScope {
+            cancel: Some(&flag),
+            ..Default::default()
+        };
+        let hits = ["a", "b"].into_iter().map(|path| {
+            if path == "b" {
+                flag.store(true, Ordering::Relaxed);
+            }
+            SearchHit {
+                path: path.into(),
+                name: None,
+                size: 0,
+            }
+        });
+        let result = scope.page(hits, 10, false, Instant::now(), 2);
+        assert!(result.hits.is_empty());
+        assert_eq!(result.matched_strings, 0);
+    }
+
+    #[test]
+    fn cancellation_during_final_filter_discards_all_hits() {
+        let flag = AtomicBool::new(false);
+        let hits = ["a", "b"].map(|path| SearchHit {
+            path: path.into(),
+            name: None,
+            size: 0,
+        });
+        let scope = SearchScope {
+            cancel: Some(&flag),
+            name_filter: Some(&|path, _| {
+                assert_eq!(path, "a");
+                flag.store(true, Ordering::Relaxed);
+                true
+            }),
+            ..Default::default()
+        };
+        assert!(
+            finalize_hits(hits.into(), 10, false, Instant::now(), 0, scope)
+                .hits
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn solid_explorer_names_keep_titles_and_skip_unnamed_payloads() {
         let req = super::super::source::SearchRequest {
             kind: SearchKind::Name,
@@ -1815,31 +2091,24 @@ mod tests {
             &req,
             |_, _| unreachable!(),
             |_| unreachable!(),
-            &[0, 1],
-            |&g| {
-                let item = |path: &str, data_type| SolidEntryRef {
-                    path: path.to_owned(),
+            &[(0, vec![0, 1, 2]), (1, vec![3, 4, 5])],
+            |row, path| {
+                let (name, data_type) = [
+                    ("a/blade.skl", None),
+                    ("a/other.skl", Some(1)),
+                    ("a/utf16.mob", Some(3)),
+                    ("a/blade.bin", Some(2)),
+                    ("blade/other.bin", Some(4)),
+                    ("blade/other.str", Some(3)),
+                ][row];
+                path.clear();
+                path.push_str(name);
+                SolidEntryRef {
                     offset: 0,
                     size: 1,
                     edited: None,
                     data_type,
-                };
-                (
-                    g,
-                    if g == 0 {
-                        vec![
-                            item("a/blade.skl", None),
-                            item("a/other.skl", Some(1)),
-                            item("a/utf16.mob", Some(3)),
-                        ]
-                    } else {
-                        vec![
-                            item("a/blade.bin", Some(2)),
-                            item("blade/other.bin", Some(4)),
-                            item("blade/other.str", Some(3)),
-                        ]
-                    },
-                )
+                }
             },
             |g| {
                 assert_eq!(g, 0);
@@ -1883,34 +2152,29 @@ mod tests {
         };
         let original = [3, 1, 0, 0, 0, 5, 2, 0, 0, 0];
         let edited = [3, 1, 0, 0, 0, 5, 3, 0, 0, 0];
-        for broken in [false, true] {
+        for (broken, cancel_read) in [(false, false), (true, false), (false, true)] {
+            let flag = AtomicBool::new(false);
             let reads = AtomicUsize::new(0);
             let out = search_nkpi_groups(
                 &req,
                 |_, _| unreachable!(),
                 |_| unreachable!(),
-                &[0, 1, 2],
-                |&g| {
-                    let item = |path: &str, edited| SolidEntryRef {
-                        path: path.to_owned(),
+                &[(0, vec![0, 1]), (1, vec![2]), (2, vec![3, 4])],
+                |row, path| {
+                    path.clear();
+                    path.push_str(["a.equ", "b.equ", "ignore.equ", "c.equ", "d.bin"][row]);
+                    SolidEntryRef {
                         offset: 0,
                         size: 10,
-                        edited,
+                        edited: (row == 3).then_some(edited.as_slice()),
                         data_type: None,
-                    };
-                    (
-                        g,
-                        match g {
-                            0 => vec![item("a.equ", None), item("b.equ", None)],
-                            1 => vec![item("ignore.equ", None)],
-                            _ => vec![item("c.equ", Some(edited.as_slice())), item("d.bin", None)],
-                        },
-                    )
+                    }
                 },
                 |g| {
                     assert_eq!(g, 0);
                     reads.fetch_add(1, Ordering::Relaxed);
-                    (!broken).then(|| original.to_vec())
+                    flag.store(cancel_read, Ordering::Relaxed);
+                    (!broken && !cancel_read).then(|| original.to_vec())
                 },
                 |i| {
                     match i {
@@ -1924,6 +2188,7 @@ mod tests {
                 |_, data, _| Some(if data == original { "old" } else { "new" }.into()),
                 SearchScope {
                     unpaged: true,
+                    cancel: Some(&flag),
                     path_filter: Some(&|p| p != "ignore.equ"),
                     name_filter: Some(&|_, name| name != Some("old")),
                     ..Default::default()
@@ -1931,7 +2196,9 @@ mod tests {
             );
             assert_eq!(reads.load(Ordering::Relaxed), 1);
             assert_eq!(out.truncated, broken);
-            if broken {
+            if cancel_read {
+                assert!(out.message.is_empty() && out.hits.is_empty());
+            } else if broken {
                 assert!(!out.message.is_empty() && out.hits.is_empty());
             } else {
                 assert_eq!(out.hits.len(), 2);
@@ -1955,22 +2222,16 @@ mod tests {
             &req,
             |_, _| Vec::new(),
             |_| HashSet::from([1, 2]),
-            &[()],
-            |_| {
-                (
-                    0,
-                    ["a.equ", "b.equ", "c.equ"]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, path)| SolidEntryRef {
-                            path: path.to_owned(),
-                            offset: 5 * i,
-                            size: 5,
-                            edited: None,
-                            data_type: None,
-                        })
-                        .collect(),
-                )
+            &[(0, vec![0, 1, 2])],
+            |row, path| {
+                path.clear();
+                path.push_str(["a.equ", "b.equ", "c.equ"][row]);
+                SolidEntryRef {
+                    offset: 5 * row,
+                    size: 5,
+                    edited: None,
+                    data_type: None,
+                }
             },
             |_| Some(data.as_flattened().to_vec()),
             |id| {

@@ -1046,6 +1046,20 @@ impl CompactPathIndex {
         }
     }
 
+    pub(super) fn string_table_paths(
+        &self,
+        cancel: super::search::SearchCancel<'_>,
+    ) -> Result<Vec<String>, ()> {
+        let mut paths = Vec::new();
+        for row in 0..self.row_count() {
+            cancel.check()?;
+            if self.row_name_str(row).ends_with(".str") {
+                paths.push(self.path_string(row));
+            }
+        }
+        Ok(paths)
+    }
+
     /// Collects all paths matching a fast predicate on `(dir_str, name_str)` without allocating
     /// full paths for non-matching rows (e.g., finding `.str` or `.lst` files in 4.5M rows).
     pub(crate) fn filter_paths_by_parts(&self, pred: impl Fn(&str, &str) -> bool) -> Vec<String> {

@@ -79,7 +79,7 @@ pub(super) fn extract_classic_binary_name_at(
                 let str_idx = read_i32_le(data, i + 11);
                 let strname = strtable.get(str_idx);
                 strview
-                    .lookup_str_opt(strid, &strname)
+                    .lookup_title(strid, &strname)
                     .and_then(|s| clean_tree_name(&s))
             } else if matches!(data[i + 5], 6..=8 | 10) {
                 let str_idx = read_i32_le(data, i + 6);
@@ -113,7 +113,7 @@ pub fn extract_plain_text_script_name(
             base: base_enc,
             comment: comment_enc,
         },
-        |id, key| strview?.lookup_str_opt(id, key),
+        |id, key| strview?.lookup_title(id, key),
     )
 }
 

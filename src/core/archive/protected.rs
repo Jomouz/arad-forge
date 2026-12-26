@@ -19,21 +19,21 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::core::archive::Publish;
 use crate::core::archive::classic::pack::OpenTimings;
 use crate::core::archive::classic::stringview::{
-    BulkStrCachePin, LazyStrPlan, LazyStringLinks, STRING_LINK_LST_CANDIDATES,
-    is_string_link_table, scan_str_raw_key_hashes,
+    BulkStrCachePin, LazyStrPlan, LazyStringLinks, STRING_LINK_LST_CANDIDATES, StrScanJob,
+    is_string_link_table, scan_str_groups, scan_str_raw_key_hashes,
 };
 use crate::core::archive::compact_paths::{CompactPathIndex, EditedPath};
 use crate::core::archive::crypto::{normalize_archive_path, read_u32_le};
 use crate::core::archive::lcg;
 use crate::core::archive::nkpi::archive::{
     INTERN_CACHE_MAX, NEW_GROUP_MAX_BYTES, NamePools, NameTagIds, NkpiVerification, SIG_NKPI,
-    SolidArchiveSaveReport, SolidGroupLru, ansi_representable, build_nkpi_hash_block,
-    encode_info_string_pools, encoding_from_codepage, infer_nkpi_data_type, intern_path_component,
-    intern_string_batch, is_list_like_path, is_valid_pool_string_id, lookup_all_pool_string_ids,
-    lookup_pool_string_ids, nkpi_entry_name, parse_info_string_pools, parse_nkpi_n_string_pairs,
-    resolve_from_pools, resolve_unique_pool_strings, scan_link_keys_in_pools,
-    script_references_wide_after, size_field, string_id_in_bounds, validate_nkpi_script_tokens,
-    verify_hsrm_layout,
+    SOLID_CACHE_BYTES, SolidArchiveSaveReport, SolidGroupLru, ansi_representable,
+    build_nkpi_hash_block, decode_solid_str, encode_info_string_pools, encoding_from_codepage,
+    infer_nkpi_data_type, intern_path_component, intern_string_batch, is_list_like_path,
+    is_valid_pool_string_id, lookup_all_pool_string_ids, lookup_pool_string_ids, nkpi_entry_name,
+    parse_info_string_pools, parse_nkpi_n_string_pairs, resolve_from_pools,
+    resolve_unique_pool_strings, scan_link_keys_in_pools, script_references_wide_after, size_field,
+    string_id_in_bounds, validate_nkpi_script_tokens, verify_hsrm_layout,
 };
 use crate::core::archive::nkpi::decompiler::{
     NkpiHeaderLayout, read_utf16le_cstr, scan_ansi_pool, scan_wide_pool, split_token_stream,
@@ -46,11 +46,11 @@ use crate::core::archive::row_edit::{
     DirectorySlots, InsertedEntry, NewEntrySpec, validate_rel_path_segments,
 };
 use crate::core::archive::search::{
-    SearchKind, SearchOutcome, SearchScope, SolidEntryRef, search_nkpi_groups,
+    RetryCache, SearchCancel, SearchKind, SearchOutcome, SearchScope, SolidEntryRef,
+    search_nkpi_groups,
 };
 use crate::core::archive::source::SearchRequest;
 use crate::core::text::encoding::{EncodingChoice, TextEncoding};
-use crate::core::text::mixed::{TextCodec, decode_text_fast};
 
 pub(crate) use crypto::aes128_ecb;
 pub use crypto::{aes256_cbc_decrypt_zero_iv, aes256_cbc_encrypt_zero_iv, aes256_encrypt_block};
@@ -186,9 +186,9 @@ pub struct ProtectedArchive {
     body_cache: Mutex<SolidGroupLru>,
     repaired_wide_cache: RepairedWideCache,
     repaired_ids: OnceLock<Box<[u32]>>,
-    string_links: OnceLock<LazyStringLinks>,
+    string_links: RetryCache<LazyStringLinks>,
     bulk_str_pins: Arc<AtomicUsize>,
-    name_tag_ids: OnceLock<NameTagIds>,
+    name_tag_ids: RetryCache<NameTagIds>,
     lst_paths: OnceLock<BTreeSet<String>>,
     pub(crate) lst_cache: OnceLock<super::lst::LstLookupIndex>,
     pub(super) edits: HashMap<usize, Vec<u8>>,
@@ -469,12 +469,12 @@ impl ProtectedArchive {
             path_pool_cache: FxHashMap::default(),
             path_index: Arc::new(CompactPathIndex::empty()),
             segment_headers: Mutex::new(HashMap::new()),
-            body_cache: Mutex::new(SolidGroupLru::new(8, 16 * 1024 * 1024)),
+            body_cache: Mutex::new(SolidGroupLru::new(8, SOLID_CACHE_BYTES)),
             repaired_wide_cache: RepairedWideCache::default(),
             repaired_ids: OnceLock::new(),
-            string_links: OnceLock::new(),
+            string_links: RetryCache::new(),
             bulk_str_pins: Arc::new(AtomicUsize::new(0)),
-            name_tag_ids: OnceLock::new(),
+            name_tag_ids: RetryCache::new(),
             lst_paths: OnceLock::new(),
             lst_cache: OnceLock::new(),
             edits: HashMap::new(),
@@ -656,10 +656,14 @@ impl ProtectedArchive {
     }
 
     pub(super) fn read_body_uncached(&self, group: usize) -> Result<Vec<u8>, String> {
+        self.read_body_checked(group, Default::default())
+    }
+
+    fn read_body_checked(&self, group: usize, cancel: SearchCancel<'_>) -> Result<Vec<u8>, String> {
         let mut lcg_buf = Vec::new();
         let mut decomp = Decompress::new(true);
         let mut body = Vec::new();
-        self.read_body_into(group, &mut lcg_buf, &mut decomp, &mut body)?;
+        self.read_body_into_checked(group, &mut lcg_buf, &mut decomp, &mut body, cancel)?;
         Ok(body)
     }
 
@@ -670,8 +674,22 @@ impl ProtectedArchive {
         decomp: &mut Decompress,
         body: &mut Vec<u8>,
     ) -> Result<(), String> {
+        self.read_body_into_checked(group, lcg_buf, decomp, body, Default::default())
+    }
+
+    fn read_body_into_checked(
+        &self,
+        group: usize,
+        lcg_buf: &mut Vec<u8>,
+        decomp: &mut Decompress,
+        body: &mut Vec<u8>,
+        cancel: SearchCancel<'_>,
+    ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("已取消读取".into());
+        }
         let expected = self.read_group_bytes(group, lcg_buf)?;
-        Self::inflate_group(lcg_buf, expected, decomp, body)?;
+        Self::inflate_group(lcg_buf, expected, decomp, body, cancel)?;
         if body.len() != expected {
             return Err(format!(
                 "分组 {group} 解压长度不符: got={} expected={expected}",
@@ -704,19 +722,41 @@ impl ProtectedArchive {
         expected: usize,
         decoder: &mut Decompress,
         body: &mut Vec<u8>,
+        cancel: SearchCancel<'_>,
     ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("已取消解压".into());
+        }
         lcg::core(compressed, lcg::MAGIC_MAIN, lcg::seed_from_key_alt("mAIn"));
-        lcg::zlib_decompress_into(compressed, expected, decoder, body)
+        if cancel.0.is_some() {
+            lcg::zlib_decompress_into_while(
+                compressed,
+                expected,
+                decoder,
+                body,
+                Some(&|| !cancel.is_cancelled()),
+            )
+        } else {
+            lcg::zlib_decompress_into(compressed, expected, decoder, body)
+        }
     }
 
     pub fn read_body(&self, group: usize) -> Result<Arc<[u8]>, String> {
+        self.read_cached_body_checked(group, Default::default())
+    }
+
+    fn read_cached_body_checked(
+        &self,
+        group: usize,
+        cancel: SearchCancel<'_>,
+    ) -> Result<Arc<[u8]>, String> {
         {
             let mut guard = self.body_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = guard.get(group) {
                 return Ok(cached);
             }
         }
-        let body: Arc<[u8]> = Arc::from(self.read_body_uncached(group)?);
+        let body: Arc<[u8]> = Arc::from(self.read_body_checked(group, cancel)?);
         let mut guard = self.body_cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(group, Arc::clone(&body));
         Ok(body)
@@ -796,6 +836,7 @@ impl ProtectedArchive {
         data: &[u8],
         data_type: Option<i32>,
         bulk: bool,
+        cancel: SearchCancel<'_>,
     ) -> Option<String> {
         nkpi_entry_name(
             path,
@@ -807,10 +848,19 @@ impl ProtectedArchive {
                 encoding: self.ansi_encoding,
                 original_wide_len: self.base_str_w_len,
                 cache: &self.name_tag_ids,
+                cancel,
             },
             bulk,
             |id| self.resolve_string(id),
-            &|id, key| self.lookup_string_link(id, key),
+            &|id, key| {
+                self.string_links_checked(cancel).ok()?.lookup_title(
+                    id,
+                    key,
+                    |path| self.decode_str_checked(path, cancel),
+                    |paths| self.scan_str_key_hashes_batch(paths, cancel),
+                    cancel,
+                )
+            },
         )
     }
 
@@ -837,33 +887,59 @@ impl ProtectedArchive {
     }
 
     fn decode_str_file(&self, path: &str) -> Option<String> {
+        self.decode_str_checked(path, Default::default())
+    }
+
+    fn decode_str_checked(&self, path: &str, cancel: SearchCancel<'_>) -> Option<String> {
         let row = self.find_row(path)?;
         let rec = &self.records[row];
-        let raw = self.read_record(row);
-        if raw.is_empty() {
+        let decode = |raw: &[u8]| {
+            decode_solid_str(
+                path,
+                raw,
+                rec.data_type == 3,
+                self.ansi_encoding,
+                self.repairs_korean_text(),
+                cancel,
+            )
+        };
+        if let Some(bytes) = self.edits.get(&row) {
+            return decode(bytes);
+        }
+        let size = rec.data_size as usize;
+        if size == 0 {
             return None;
         }
-        if rec.data_type == 3 {
-            let (plain, invalid) = encoding_rs::UTF_16LE.decode_with_bom_removal(&raw);
-            let plain = plain.trim_end_matches('\0');
-            if !invalid && let Some(repaired) = self.repair_text_entry(path, plain) {
-                return Some(repaired);
-            }
-            return Some(plain.to_owned());
+        let start = rec.data_offset as usize;
+        let range = start..start.checked_add(size)?;
+        // Oversized tables cannot share the interactive group cache. Avoid
+        // copying them into an Arc and evicting the current working set.
+        if size > SOLID_CACHE_BYTES {
+            decode(
+                self.read_body_checked(rec.group_index as usize, cancel)
+                    .ok()?
+                    .get(range)?,
+            )
+        } else {
+            decode(
+                self.read_cached_body_checked(rec.group_index as usize, cancel)
+                    .ok()?
+                    .get(range)?,
+            )
         }
-        let codec = TextCodec {
-            base: self.ansi_encoding,
-            comment: self.ansi_encoding,
-        };
-        Some(decode_text_fast(path, &raw, codec))
     }
 
     pub(crate) fn string_links(&self) -> &LazyStringLinks {
-        self.string_links.get_or_init(|| {
+        self.string_links_checked(Default::default())
+            .expect("uncancellable link plan")
+    }
+
+    fn string_links_checked(&self, cancel: SearchCancel<'_>) -> Result<&LazyStringLinks, ()> {
+        self.string_links.get_or_try_init(cancel, || {
             let mut pairs = Vec::new();
             for cand in STRING_LINK_LST_CANDIDATES {
                 if let Some(rec) = self.find(cand) {
-                    let raw = self.read_by_path(cand);
+                    let raw = lcg::serial_read(|| self.read_by_path(cand));
                     let parsed = parse_nkpi_n_string_pairs(
                         &raw,
                         rec.data_type as i32,
@@ -876,12 +952,13 @@ impl ProtectedArchive {
                     }
                 }
             }
-            let str_owned = self
-                .path_index
-                .filter_paths_by_parts(|_, name| name.ends_with(".str"));
+            let str_owned = self.path_index.string_table_paths(cancel)?;
             let str_paths: FxHashSet<&str> = str_owned.iter().map(String::as_str).collect();
             let plan = LazyStrPlan::build(pairs, &str_paths, self.ansi_encoding);
-            LazyStringLinks::new_with_pin(plan, Arc::clone(&self.bulk_str_pins))
+            Ok(LazyStringLinks::new_with_pin(
+                plan,
+                Arc::clone(&self.bulk_str_pins),
+            ))
         })
     }
 
@@ -893,11 +970,10 @@ impl ProtectedArchive {
         !self.string_links().is_empty()
     }
 
-    fn scan_str_key_hashes_batch(&self, paths: &[&str]) -> Vec<Vec<u64>> {
-        type StrScanJob<'a> = (usize, &'a str, usize, usize, bool);
+    fn scan_str_key_hashes_batch(&self, paths: &[&str], cancel: SearchCancel<'_>) -> Vec<Vec<u64>> {
         let mut results = vec![Vec::new(); paths.len()];
         let mut by_group: FxHashMap<usize, Vec<StrScanJob<'_>>> = FxHashMap::default();
-        for (slot, &path) in paths.iter().enumerate() {
+        for (&path, hashes) in paths.iter().zip(&mut results) {
             let Some(row) = self.find_row(path) else {
                 continue;
             };
@@ -909,37 +985,25 @@ impl ProtectedArchive {
                     edited,
                     is_utf16_type3,
                     self.ansi_encoding,
-                    &mut results[slot],
+                    hashes,
+                    cancel,
                 );
             } else {
-                by_group.entry(rec.group_index as usize).or_default().push((
-                    slot,
-                    path,
-                    rec.data_offset as usize,
-                    rec.data_size as usize,
-                    is_utf16_type3,
-                ));
-            }
-        }
-        // The shared fallback index initializes once. Other search workers can be
-        // waiting on it, so decompression must not depend on the Rayon pool here.
-        for (group_idx, items) in by_group {
-            let Ok(chunk) = self.read_body_uncached(group_idx) else {
-                continue;
-            };
-            for (slot, path, off, size, is_utf16_type3) in items {
-                let end = off.saturating_add(size);
-                if let Some(slice) = chunk.get(off..end) {
-                    scan_str_raw_key_hashes(
+                by_group
+                    .entry(rec.group_index as usize)
+                    .or_default()
+                    .push(StrScanJob {
                         path,
-                        slice,
-                        is_utf16_type3,
-                        self.ansi_encoding,
-                        &mut results[slot],
-                    );
-                }
+                        offset: rec.data_offset as usize,
+                        size: rec.data_size as usize,
+                        utf16: is_utf16_type3,
+                        hashes,
+                    });
             }
         }
+        scan_str_groups(by_group, self.ansi_encoding, cancel, |group| {
+            self.read_body_checked(group, cancel).ok()
+        });
         results
     }
 
@@ -948,7 +1012,7 @@ impl ProtectedArchive {
             id,
             key,
             |path| self.decode_str_file(path),
-            |paths| self.scan_str_key_hashes_batch(paths),
+            |paths| self.scan_str_key_hashes_batch(paths, Default::default()),
         )
     }
 
@@ -2519,6 +2583,7 @@ impl ProtectedArchive {
                                         old_len,
                                         decoder,
                                         old_body,
+                                        Default::default(),
                                     )?;
                                     if old_body.len() != old_len {
                                         return Err("源分组解压长度不符".into());
@@ -2527,7 +2592,9 @@ impl ProtectedArchive {
                                 });
                         Some((index, group, matched))
                     });
-                    if Self::inflate_group(compressed, expected, decoder, body).is_err() {
+                    if Self::inflate_group(compressed, expected, decoder, body, Default::default())
+                        .is_err()
+                    {
                         part.inflate_errors += 1;
                         return (part, None);
                     }
@@ -2684,29 +2751,24 @@ impl ProtectedArchive {
         query: &SearchRequest,
         scope: SearchScope<'_>,
     ) -> SearchOutcome {
-        let mut by_group: Vec<Vec<usize>> = Vec::new();
+        let mut by_group = Vec::new();
         let mut new_bucket: Vec<usize> = Vec::new();
         if query.kind != SearchKind::Path || scope.needs_solid_names() {
-            by_group.resize_with(self.groups.len(), Vec::new);
+            by_group.extend((0..self.groups.len()).map(|i| (i, Vec::new())));
             scope.visit_solid_candidates(&self.path_index, |i| {
                 let rec = &self.records[i];
                 if rec.group_index == NEW_PROTECTED_GROUP {
                     new_bucket.push(i);
-                } else if let Some(bucket) = by_group.get_mut(rec.group_index as usize) {
+                } else if let Some((_, bucket)) = by_group.get_mut(rec.group_index as usize) {
                     bucket.push(i);
                 }
             });
         }
-        let bulk_names = by_group.iter().map(Vec::len).sum::<usize>() + new_bucket.len() >= 4096;
-        let mut non_empty_groups: Vec<usize> = by_group
-            .iter()
-            .enumerate()
-            .filter_map(|(g, rows)| (!rows.is_empty()).then_some(g))
-            .collect();
+        by_group.retain(|(_, rows)| !rows.is_empty());
         if !new_bucket.is_empty() {
-            non_empty_groups.push(NEW_PROTECTED_GROUP as usize);
+            by_group.push((NEW_PROTECTED_GROUP as usize, new_bucket));
         }
-
+        let bulk_names = by_group.iter().map(|(_, rows)| rows.len()).sum::<usize>() >= 4096;
         search_nkpi_groups(
             query,
             |pm, scope| {
@@ -2742,38 +2804,36 @@ impl ProtectedArchive {
                 }
                 set
             },
-            &non_empty_groups,
-            |&g| {
-                let rows = if g == NEW_PROTECTED_GROUP as usize {
-                    new_bucket.as_slice()
-                } else {
-                    by_group[g].as_slice()
-                };
-                let items = rows
-                    .iter()
-                    .map(|&k| SolidEntryRef {
-                        path: self.path_index.path_string(k),
-                        offset: self.records[k].data_offset as usize,
-                        size: self
-                            .edits
-                            .get(&k)
-                            .map_or(self.records[k].data_size as usize, Vec::len),
-                        edited: self.edits.get(&k).map(Vec::as_slice),
-                        data_type: Some(self.records[k].data_type as i32),
-                    })
-                    .collect();
-                (g, items)
+            &by_group,
+            |k, path| {
+                self.path_index.write_path(k, path);
+                let rec = &self.records[k];
+                let edited = self.edits.get(&k).map(Vec::as_slice);
+                SolidEntryRef {
+                    offset: rec.data_offset as usize,
+                    size: edited.map_or(rec.data_size as usize, <[u8]>::len),
+                    edited,
+                    data_type: Some(rec.data_type as i32),
+                }
             },
             |g| {
                 if g == NEW_PROTECTED_GROUP as usize {
                     Some(Vec::new())
                 } else {
-                    self.read_body_uncached(g).ok()
+                    self.read_body_checked(g, SearchCancel(scope.cancel)).ok()
                 }
             },
             |idx| self.resolve_string(idx),
             Some(&|id, key| self.lookup_string_link(id, key)),
-            |path, data, data_type| self.entry_name(path, data, data_type, bulk_names),
+            |path, data, data_type| {
+                self.entry_name(
+                    path,
+                    data,
+                    data_type,
+                    bulk_names,
+                    SearchCancel(scope.cancel),
+                )
+            },
             scope,
         )
     }

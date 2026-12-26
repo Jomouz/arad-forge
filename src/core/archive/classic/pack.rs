@@ -1309,7 +1309,7 @@ impl ClassicPack {
             return extract_classic_binary_name_at(path, data, &self.strtable, &self.strview);
         }
         extract_plain_text_script_name_at(path, data, self.text_codec(), |id, key| {
-            self.strview.lookup_str_opt(id, key)
+            self.strview.lookup_title(id, key)
         })
     }
 
