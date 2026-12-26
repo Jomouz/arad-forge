@@ -19,7 +19,8 @@ encoding_rs = "0.8.44"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 hashbrown = { version = "0.17", default-features = false }
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
-lz4_flex = "0.14"
+# Only block compression is used for string pools and index caches.
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 memchr = "2"
 memmap2 = "0.9"
 mimalloc = "0.1"
