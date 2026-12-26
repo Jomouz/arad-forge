@@ -561,6 +561,71 @@ fn folder_roundtrip_is_atomic_undoable_and_rejects_stale_plans() {
 }
 
 #[test]
+#[ignore = "release benchmark; set ARAD_FORGE_BENCH_PVF and ARAD_FORGE_BENCH_TITLE"]
+fn measure_explorer_cancellation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let path = std::env::var_os("ARAD_FORGE_BENCH_PVF").expect("archive");
+    let term = std::env::var("ARAD_FORGE_BENCH_TITLE").expect("known matching title");
+    assert!(!term.trim().is_empty());
+    let open = || {
+        Source::open(
+            std::path::Path::new(&path),
+            crate::core::text::EncodingChoice::Auto,
+        )
+        .unwrap()
+    };
+    let names = [query(SearchKind::Name, &term)];
+    let paths = [query(SearchKind::Path, "equipment/")];
+    let full = |source: &Source| {
+        let start = Instant::now();
+        let out = source.search_layers(&names, &[]);
+        println!(
+            "full_us={} hits={}",
+            start.elapsed().as_micros(),
+            out.hits.len()
+        );
+        assert!(!out.truncated && !out.hits.is_empty());
+        out.hits
+            .into_iter()
+            .map(|h| (h.path, h.name, h.size))
+            .collect::<Vec<_>>()
+    };
+    // A fresh archive must give the same results as one whose lazy caches
+    // were interrupted. Do not include the timer thread join in the latency.
+    let expected = full(&open());
+    let source = open();
+    for (phase, request) in [("cold_start", &names), ("warm", &names), ("path", &paths)] {
+        let delays: &[u64] = if request[0].kind == SearchKind::Path {
+            &[10, 20, 30, 40, 50, 50, 50, 50, 50, 60, 70, 100]
+        } else {
+            &[50, 50, 50, 50, 50, 100, 200, 400]
+        };
+        for &delay in delays {
+            let flag = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let timer = scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(delay));
+                    let sent = Instant::now();
+                    flag.store(true, Ordering::Relaxed);
+                    (sent, Instant::now())
+                });
+                let (_out, timeline) = crate::core::archive::search::timing::measure(|| {
+                    source.search_layers_with_cancel(request, &[], &flag)
+                });
+                let (sent, confirmed) = timer.join().unwrap();
+                println!(
+                    "{phase} delay_ms={delay} {}",
+                    timeline.report(sent, confirmed)
+                );
+            });
+        }
+        assert!(full(&source) == expected, "results changed after {phase}");
+    }
+}
+
+#[test]
 #[ignore = "release benchmark; set ARAD_FORGE_BENCH_PVF for real searches"]
 fn measure_explorer_workloads() {
     use crate::core::text::EncodingChoice;

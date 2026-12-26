@@ -17,8 +17,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use crate::core::archive::Publish;
 use crate::core::archive::classic::pack::OpenTimings;
 use crate::core::archive::classic::stringview::{
-    BulkStrCachePin, LazyStrPlan, LazyStringLinks, STRING_LINK_LST_CANDIDATES,
-    is_string_link_table, parse_text_n_string_lst, scan_str_raw_key_hashes,
+    BulkStrCachePin, LazyStrPlan, LazyStringLinks, STRING_LINK_LST_CANDIDATES, StrScanJob,
+    is_string_link_table, parse_text_n_string_lst, scan_str_groups, scan_str_raw_key_hashes,
 };
 use crate::core::archive::compact_paths::{CompactPathIndex, EditedPath};
 use crate::core::archive::crypto::{normalize_archive_path, read_u32_le};
@@ -29,18 +29,22 @@ use crate::core::archive::nkpi::decompiler::{
 };
 use crate::core::archive::nkpi::text_repair::{
     RepairedWideCache, compute_repaired_ids, for_each_wide_pool_text, repair_korean_string_table,
+    repair_table_checked,
 };
 use crate::core::archive::nkpi::wide_pool::{WideEntry, WideStringPool};
 use crate::core::archive::row_edit::{
     DirectorySlots, InsertedEntry, NewEntrySpec, validate_rel_path_segments,
 };
 use crate::core::archive::search::{
-    SearchKind, SearchOutcome, SearchScope, SolidEntryRef, search_nkpi_groups,
+    RetryCache, SearchCancel, SearchKind, SearchOutcome, SearchScope, SolidEntryRef,
+    search_nkpi_groups,
 };
 use crate::core::archive::source::SearchRequest;
 use crate::core::script::syntax::parse_string_link;
 use crate::core::text::encoding::{EncodingChoice, TextEncoding};
 use crate::core::text::mixed::{TextCodec, decode_text_fast};
+
+pub(in crate::core::archive) const SOLID_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 pub const SIG_NKPI: u32 = 0x6970_6B6E; // 'nkpi'
 pub(in crate::core::archive) const NEW_ENTRY_GROUP: usize = usize::MAX;
@@ -221,9 +225,9 @@ pub struct NkpiArchive {
     path_pool_cache: FxHashMap<String, i32>,
     repaired_wide_cache: RepairedWideCache,
     repaired_ids: OnceLock<Box<[u32]>>,
-    string_links: OnceLock<LazyStringLinks>,
+    string_links: RetryCache<LazyStringLinks>,
     bulk_str_pins: Arc<AtomicUsize>,
-    name_tag_ids: OnceLock<NameTagIds>,
+    name_tag_ids: RetryCache<NameTagIds>,
     lst_paths: OnceLock<BTreeSet<String>>,
     pub(crate) lst_cache: OnceLock<super::super::lst::LstLookupIndex>,
     path_index: Arc<CompactPathIndex>,
@@ -544,13 +548,13 @@ impl NkpiArchive {
             path_pool_cache: FxHashMap::default(),
             repaired_wide_cache: RepairedWideCache::default(),
             repaired_ids: OnceLock::new(),
-            string_links: OnceLock::new(),
+            string_links: RetryCache::new(),
             bulk_str_pins: Arc::new(AtomicUsize::new(0)),
-            name_tag_ids: OnceLock::new(),
+            name_tag_ids: RetryCache::new(),
             lst_paths: OnceLock::new(),
             lst_cache: OnceLock::new(),
             path_index,
-            chunk_cache: Mutex::new(SolidGroupLru::new(8, 16 * 1024 * 1024)),
+            chunk_cache: Mutex::new(SolidGroupLru::new(8, SOLID_CACHE_BYTES)),
             edits: HashMap::new(),
             mutation_epoch: 0,
         })
@@ -1866,6 +1870,7 @@ impl NkpiArchive {
         data: &[u8],
         data_type: Option<i32>,
         bulk: bool,
+        cancel: SearchCancel<'_>,
     ) -> Option<String> {
         nkpi_entry_name(
             path,
@@ -1877,10 +1882,19 @@ impl NkpiArchive {
                 encoding: self.ansi_encoding,
                 original_wide_len: self.base_str_w_len,
                 cache: &self.name_tag_ids,
+                cancel,
             },
             bulk,
             |id| self.resolve_string(id),
-            &|id, key| self.lookup_string_link(id, key),
+            &|id, key| {
+                self.string_links_checked(cancel).ok()?.lookup_title(
+                    id,
+                    key,
+                    |path| self.decode_str_checked(path, cancel),
+                    |paths| self.scan_str_key_hashes_batch(paths, cancel),
+                    cancel,
+                )
+            },
         )
     }
 
@@ -1907,32 +1921,53 @@ impl NkpiArchive {
     }
 
     fn decode_str_file(&self, path: &str) -> Option<String> {
+        self.decode_str_checked(path, Default::default())
+    }
+
+    fn decode_str_checked(&self, path: &str, cancel: SearchCancel<'_>) -> Option<String> {
         let entry = self.find(path)?;
-        let raw = self.read_data(entry);
-        if raw.is_empty() {
+        let decode = |raw: &[u8]| {
+            decode_solid_str(
+                path,
+                raw,
+                entry.data_type == 3,
+                self.ansi_encoding,
+                self.repairs_korean_text(),
+                cancel,
+            )
+        };
+        if let Some(bytes) = self.edits.get(&entry.index) {
+            return decode(bytes);
+        }
+        let size = entry.data_size;
+        if size == 0 {
             return None;
         }
-        if entry.data_type == 3 {
-            let (plain, invalid) = encoding_rs::UTF_16LE.decode_with_bom_removal(&raw);
-            let plain = plain.trim_end_matches('\0');
-            if !invalid && let Some(repaired) = self.repair_text_entry(path, plain) {
-                return Some(repaired);
-            }
-            return Some(plain.to_owned());
+        let start = entry.data_offset;
+        let range = start..start.checked_add(size)?;
+        // Oversized tables cannot share the interactive group cache. Avoid
+        // copying them into an Arc and evicting the current working set.
+        if size > SOLID_CACHE_BYTES {
+            decode(
+                self.decompress_chunk_uncached(entry.chunk_index)?
+                    .get(range)?,
+            )
+        } else {
+            decode(self.get_chunk(entry.chunk_index)?.get(range)?)
         }
-        let codec = TextCodec {
-            base: self.ansi_encoding,
-            comment: self.ansi_encoding,
-        };
-        Some(decode_text_fast(path, &raw, codec))
     }
 
     pub(crate) fn string_links(&self) -> &LazyStringLinks {
-        self.string_links.get_or_init(|| {
+        self.string_links_checked(Default::default())
+            .expect("uncancellable link plan")
+    }
+
+    fn string_links_checked(&self, cancel: SearchCancel<'_>) -> Result<&LazyStringLinks, ()> {
+        self.string_links.get_or_try_init(cancel, || {
             let mut pairs = Vec::new();
             for cand in STRING_LINK_LST_CANDIDATES {
                 if let Some(entry) = self.find(cand) {
-                    let raw = self.read_data(entry);
+                    let raw = lcg::serial_read(|| self.read_data(entry));
                     let parsed = parse_nkpi_n_string_pairs(
                         &raw,
                         entry.data_type,
@@ -1945,12 +1980,13 @@ impl NkpiArchive {
                     }
                 }
             }
-            let str_owned = self
-                .path_index
-                .filter_paths_by_parts(|_, name| name.ends_with(".str"));
+            let str_owned = self.path_index.string_table_paths(cancel)?;
             let str_paths: FxHashSet<&str> = str_owned.iter().map(String::as_str).collect();
             let plan = LazyStrPlan::build(pairs, &str_paths, self.ansi_encoding);
-            LazyStringLinks::new_with_pin(plan, Arc::clone(&self.bulk_str_pins))
+            Ok(LazyStringLinks::new_with_pin(
+                plan,
+                Arc::clone(&self.bulk_str_pins),
+            ))
         })
     }
 
@@ -1962,11 +1998,10 @@ impl NkpiArchive {
         !self.string_links().is_empty()
     }
 
-    fn scan_str_key_hashes_batch(&self, paths: &[&str]) -> Vec<Vec<u64>> {
-        type StrScanJob<'a> = (usize, &'a str, usize, usize, bool);
+    fn scan_str_key_hashes_batch(&self, paths: &[&str], cancel: SearchCancel<'_>) -> Vec<Vec<u64>> {
         let mut results = vec![Vec::new(); paths.len()];
         let mut by_group: FxHashMap<usize, Vec<StrScanJob<'_>>> = FxHashMap::default();
-        for (slot, &path) in paths.iter().enumerate() {
+        for (&path, hashes) in paths.iter().zip(&mut results) {
             let Some(entry) = self.find(path) else {
                 continue;
             };
@@ -1977,37 +2012,25 @@ impl NkpiArchive {
                     edited,
                     is_utf16_type3,
                     self.ansi_encoding,
-                    &mut results[slot],
+                    hashes,
+                    cancel,
                 );
             } else {
-                by_group.entry(entry.chunk_index).or_default().push((
-                    slot,
-                    path,
-                    entry.data_offset,
-                    entry.data_size,
-                    is_utf16_type3,
-                ));
-            }
-        }
-        // The shared fallback index initializes once. Other search workers can be
-        // waiting on it, so decompression must not depend on the Rayon pool here.
-        for (group_idx, items) in by_group {
-            let Some(chunk) = self.decompress_chunk_uncached(group_idx) else {
-                continue;
-            };
-            for (slot, path, off, size, is_utf16_type3) in items {
-                let end = off.saturating_add(size);
-                if let Some(slice) = chunk.get(off..end) {
-                    scan_str_raw_key_hashes(
+                by_group
+                    .entry(entry.chunk_index)
+                    .or_default()
+                    .push(StrScanJob {
                         path,
-                        slice,
-                        is_utf16_type3,
-                        self.ansi_encoding,
-                        &mut results[slot],
-                    );
-                }
+                        offset: entry.data_offset,
+                        size: entry.data_size,
+                        utf16: is_utf16_type3,
+                        hashes,
+                    });
             }
         }
+        scan_str_groups(by_group, self.ansi_encoding, cancel, |group| {
+            self.decompress_chunk_uncached(group)
+        });
         results
     }
 
@@ -2016,7 +2039,7 @@ impl NkpiArchive {
             id,
             key,
             |path| self.decode_str_file(path),
-            |paths| self.scan_str_key_hashes_batch(paths),
+            |paths| self.scan_str_key_hashes_batch(paths, Default::default()),
         )
     }
 
@@ -2026,7 +2049,7 @@ impl NkpiArchive {
             id,
             key,
             |path| self.decode_str_file(path),
-            |paths| self.scan_str_key_hashes_batch(paths),
+            |paths| self.scan_str_key_hashes_batch(paths, Default::default()),
         )
     }
 
@@ -2421,21 +2444,15 @@ impl NkpiArchive {
                 set
             },
             &group_list,
-            |(gidx, entry_indices)| {
-                let items = entry_indices
-                    .iter()
-                    .map(|&ei| {
-                        let e = &self.entries[ei];
-                        SolidEntryRef {
-                            path: self.path_index.path_string(ei),
-                            offset: e.data_offset,
-                            size: self.current_size(e),
-                            edited: self.edits.get(&ei).map(Vec::as_slice),
-                            data_type: Some(e.data_type),
-                        }
-                    })
-                    .collect();
-                (*gidx, items)
+            |ei, path| {
+                self.path_index.write_path(ei, path);
+                let e = &self.entries[ei];
+                SolidEntryRef {
+                    offset: e.data_offset,
+                    size: self.current_size(e),
+                    edited: self.edits.get(&ei).map(Vec::as_slice),
+                    data_type: Some(e.data_type),
+                }
             },
             |g| {
                 if g == NEW_ENTRY_GROUP {
@@ -2446,7 +2463,15 @@ impl NkpiArchive {
             },
             |idx| self.resolve_string(idx),
             Some(&|id, key| self.lookup_string_link(id, key)),
-            |path, data, data_type| self.entry_name(path, data, data_type, bulk_names),
+            |path, data, data_type| {
+                self.entry_name(
+                    path,
+                    data,
+                    data_type,
+                    bulk_names,
+                    SearchCancel(scope.cancel),
+                )
+            },
             scope,
         )
     }
@@ -3441,25 +3466,31 @@ impl NameTagIds {
         }
     }
 
-    fn read(ansi: &[u8], wide: &WideStringPool) -> Self {
+    fn read(ansi: &[u8], wide: &WideStringPool, cancel: SearchCancel<'_>) -> Result<Self, ()> {
         let mut tags = Self::default();
-        let mut offset = 0;
-        for entry in ansi.split_inclusive(|&byte| byte == 0) {
-            let Ok(id) = i32::try_from(offset * 2) else {
-                break;
-            };
-            tags.record(
-                id,
-                WideEntry::Ascii(entry.strip_suffix(&[0]).unwrap_or(entry)),
-            );
-            offset += entry.len();
+        // Only a closing bracket followed by NUL (or EOF) can finish a tag.
+        // Keep the look-behind across chunk boundaries for suffix offsets.
+        const CHUNK: usize = 64 * 1024;
+        for (chunk, bytes) in ansi.chunks(CHUNK).enumerate() {
+            cancel.check()?;
+            for pos in memchr::memchr_iter(b']', bytes) {
+                let end = chunk * CHUNK + pos + 1;
+                if ansi.get(end).is_some_and(|&next| next != 0) {
+                    continue;
+                }
+                let start = end.saturating_sub(b"[map name]".len());
+                if let Ok(id) = i32::try_from(start * 2) {
+                    tags.record(id, WideEntry::Ascii(&ansi[start..end]));
+                }
+            }
         }
         // Do not cache mutable tail IDs: undo can reuse them for different tags.
         wide.for_each_entry(false, |id, entry| {
             tags.record(id, entry);
-            true
+            !cancel.is_cancelled()
         });
-        tags
+        cancel.check()?;
+        Ok(tags)
     }
 
     fn appended(id: i32, original_wide_len: usize) -> bool {
@@ -3472,7 +3503,8 @@ pub(in crate::core::archive) struct NamePools<'a> {
     pub wide: &'a WideStringPool,
     pub encoding: TextEncoding,
     pub original_wide_len: usize,
-    pub cache: &'a OnceLock<NameTagIds>,
+    pub cache: &'a RetryCache<NameTagIds>,
+    pub cancel: SearchCancel<'a>,
 }
 
 impl NamePools<'_> {
@@ -3508,6 +3540,53 @@ impl NamePools<'_> {
     }
 }
 
+/// Large UTF-16 tables can outlive a cancelled search. Decode into the final
+/// string incrementally so no second full-size copy is needed for trimming.
+pub(in crate::core::archive) fn decode_solid_str(
+    path: &str,
+    raw: &[u8],
+    utf16: bool,
+    encoding: TextEncoding,
+    repair: bool,
+    cancel: SearchCancel<'_>,
+) -> Option<String> {
+    cancel.check().ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    if !utf16 {
+        return Some(decode_text_fast(
+            path,
+            raw,
+            TextCodec {
+                base: encoding,
+                comment: encoding,
+            },
+        ));
+    }
+    let mut decoder = encoding_rs::UTF_16LE.new_decoder_with_bom_removal();
+    let mut text = String::with_capacity(raw.len());
+    let mut invalid = false;
+    let mut chunks = raw.chunks(256 * 1024).peekable();
+    while let Some(chunk) = chunks.next() {
+        cancel.check().ok()?;
+        text.reserve(decoder.max_utf8_buffer_length(chunk.len())?);
+        let (result, _, malformed) =
+            decoder.decode_to_string(chunk, &mut text, chunks.peek().is_none());
+        debug_assert_eq!(result, encoding_rs::CoderResult::InputEmpty);
+        invalid |= malformed;
+    }
+    text.truncate(text.trim_end_matches('\0').len());
+    if !invalid
+        && repair
+        && let Some(repaired) = repair_table_checked(path, &text, cancel)
+    {
+        return Some(repaired);
+    }
+    cancel.check().ok()?;
+    Some(text)
+}
+
 pub(in crate::core::archive) fn nkpi_entry_name(
     path: &str,
     data: &[u8],
@@ -3540,7 +3619,10 @@ pub(in crate::core::archive) fn nkpi_entry_name(
         Some(
             pools
                 .cache
-                .get_or_init(|| NameTagIds::read(pools.ansi, pools.wide)),
+                .get_or_try_init(pools.cancel, || {
+                    NameTagIds::read(pools.ansi, pools.wide, pools.cancel)
+                })
+                .ok()?,
         )
     } else {
         pools.cache.get()
@@ -3867,6 +3949,69 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn interrupted_title_id_scan_does_not_publish_partial_results() {
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let wide = WideStringPool::empty();
+        let cache = RetryCache::new();
+        let title = || {
+            nkpi_entry_name(
+                "example.equ",
+                &[3, 0, 0, 0, 0, 5, 1, 0, 0, 0],
+                Some(1),
+                NamePools {
+                    ansi: b"[name]\0",
+                    wide: &wide,
+                    encoding: TextEncoding::UTF8,
+                    original_wide_len: 0,
+                    cache: &cache,
+                    cancel: SearchCancel(Some(&flag)),
+                },
+                true,
+                |_| "Title".into(),
+                &|_, _| None,
+            )
+        };
+        assert!(title().is_none() && cache.get().is_none());
+        flag.store(false, Ordering::Relaxed);
+        assert_eq!(title().as_deref(), Some("Title"));
+    }
+
+    #[test]
+    fn chunked_table_decoding_matches_whole_utf16_at_surrogate_boundaries() {
+        let mut raw: Vec<_> = format!("\u{feff}{}😀装備\0\0", "x".repeat(128 * 1024 - 2))
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for odd in [false, true] {
+            if odd {
+                raw.push(0xff);
+            }
+            let (whole, _) = encoding_rs::UTF_16LE.decode_with_bom_removal(&raw);
+            let actual = decode_solid_str(
+                "a.str",
+                &raw,
+                true,
+                TextEncoding::CN,
+                false,
+                Default::default(),
+            )
+            .unwrap();
+            assert_eq!(actual, whole.trim_end_matches('\0'));
+        }
+    }
+
+    #[test]
+    fn ansi_title_suffix_crosses_scan_boundary_and_accepts_eof() {
+        let mut ansi = vec![b'x'; 65532];
+        ansi.extend_from_slice(b"[MAP NAME]\0[name]suffix\0[name2]");
+        let tags =
+            NameTagIds::read(&ansi, &WideStringPool::empty(), SearchCancel::default()).unwrap();
+        assert_eq!(tags.map_name, [65532 * 2]);
+        assert!(tags.name.is_empty());
+        assert_eq!(tags.alternate, [((ansi.len() - 7) * 2) as i32]);
+    }
+
+    #[test]
     fn explorer_title_cache_accepts_legacy_offsets_and_secondary_names() {
         let ansi = b"prefix[NAME]\0[name2]\0[name]suffix\0";
         let raw: Vec<_> = "旧[NaMe]\0"
@@ -3880,7 +4025,7 @@ mod tests {
             (26, Some("Title")),
             (42, None),
         ] {
-            let cache = OnceLock::new();
+            let cache = RetryCache::new();
             for bulk in [false, true, false] {
                 let title = nkpi_entry_name(
                     "hero.mob",
@@ -3892,6 +4037,7 @@ mod tests {
                         encoding: TextEncoding::UTF8,
                         original_wide_len: raw.len(),
                         cache: &cache,
+                        cancel: SearchCancel::default(),
                     },
                     bulk,
                     |_| "Title".into(),
@@ -3909,7 +4055,7 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         let wide = WideStringPool::empty();
-        let cache = OnceLock::new();
+        let cache = RetryCache::new();
         let title = |path| {
             nkpi_entry_name(
                 path,
@@ -3921,6 +4067,7 @@ mod tests {
                     encoding: TextEncoding::UTF8,
                     original_wide_len: 0,
                     cache: &cache,
+                    cancel: SearchCancel::default(),
                 },
                 true,
                 |_| unreachable!(),

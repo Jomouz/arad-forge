@@ -164,7 +164,15 @@ impl WorkspaceSession {
 
         // Classify before truncation, and parse each source at most once even
         // when looking for both languages (enum tables can be quite long).
-        let native = || resolved.native_comments.iter().map(|n| n.text.as_str());
+        // Preserve the per-script Japanese evidence collected before reducing
+        // a native comment to a short, potentially Han-only summary.
+        let native = || {
+            resolved
+                .native_comments
+                .iter()
+                .filter(|n| n.lang != "日")
+                .map(|n| n.text.as_str())
+        };
         let comments = resolved
             .user_comment
             .as_deref()
@@ -761,6 +769,27 @@ pub(super) fn invalidate_file_names(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contextual_japanese_title_is_not_a_chinese_summary() {
+        let mut session = WorkspaceSession::new_ephemeral();
+        session.annotations.right.summary_language = SummaryLanguage::Chinese;
+        session.annotations.right.prefer_native_comments = true;
+        let mut tag = session.lookup_tag("example").into_owned();
+        tag.user_comment = None;
+        tag.library_comment = Some("攻击力".into());
+        for text in ["攻撃力", "[スキル] 攻撃力"] {
+            tag.native_comments = vec![crate::core::catalog::NativeComment {
+                lang: "日",
+                text: text.into(),
+                count: 1,
+            }];
+            assert_eq!(
+                session.resolved_tag_summary(&tag, None, 30).as_deref(),
+                Some("攻击力")
+            );
+        }
+    }
 
     #[test]
     fn bilingual_limits_include_separator_and_ellipses() {

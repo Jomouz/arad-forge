@@ -19,7 +19,8 @@ use crate::core::archive::npk::NpkArchive;
 use crate::core::archive::protected::{ProtectedArchive, find_sibling_client};
 use crate::core::archive::render::{is_text_like_ext, looks_like_plain_text};
 use crate::core::archive::search::{
-    SearchHit, SearchKind, SearchOutcome, SearchScope, search_classic_scoped, search_limit,
+    SearchCancel, SearchHit, SearchKind, SearchOutcome, SearchScope, search_classic_scoped,
+    search_limit,
 };
 use crate::core::catalog::{
     extract_tags_from_classic_script, extract_tags_from_nkpi_script, extract_tags_from_plain_text,
@@ -1002,11 +1003,11 @@ impl Source {
             Self::Legacy(a) => a.name_from_bytes(path_lower, raw),
             Self::Nkpi(a) => {
                 let dt = nkpi_type.or_else(|| a.find(path_lower).map(|e| e.data_type));
-                a.entry_name(path_lower, raw, dt, false)
+                a.entry_name(path_lower, raw, dt, false, Default::default())
             }
             Self::Protected(a) => {
                 let dt = nkpi_type.or_else(|| a.find(path_lower).map(|r| r.data_type as i32));
-                a.entry_name(path_lower, raw, dt, false)
+                a.entry_name(path_lower, raw, dt, false, Default::default())
             }
             Self::Npk(_) => None,
         }
@@ -1024,7 +1025,13 @@ impl Source {
                     return None;
                 }
                 let data = a.read_data(e);
-                a.entry_name(path_lower, &data, Some(e.data_type), false)
+                a.entry_name(
+                    path_lower,
+                    &data,
+                    Some(e.data_type),
+                    false,
+                    Default::default(),
+                )
             }
             Self::Protected(a) => {
                 let row = a.find_row(path_lower)?;
@@ -1033,7 +1040,13 @@ impl Source {
                     return None;
                 }
                 let data = a.read_record(row);
-                a.entry_name(path_lower, &data, Some(rec.data_type as i32), false)
+                a.entry_name(
+                    path_lower,
+                    &data,
+                    Some(rec.data_type as i32),
+                    false,
+                    Default::default(),
+                )
             }
             Self::Npk(_) => None,
         }
@@ -1856,6 +1869,10 @@ impl Source {
     ) -> SearchOutcome {
         use crate::core::text::search::KeywordMatcher;
         let start = Instant::now();
+        let token = SearchCancel(cancel);
+        if token.is_cancelled() {
+            return SearchOutcome::cancelled(start);
+        }
         let Some(initial) = requests.first() else {
             return SearchScope::default().page(std::iter::empty(), 0, false, start, 0);
         };
@@ -1903,6 +1920,8 @@ impl Source {
             .any(|q| q.kind == SearchKind::Name)
             .then(|| self.pin_bulk_str_cache())
             .flatten();
+        #[cfg(test)]
+        super::search::timing::mark("dispatch_candidates");
         let mut out = self.search_scoped(
             first,
             SearchScope {
@@ -1914,7 +1933,7 @@ impl Source {
         while let Some(req) = content.next() {
             if out.hits.is_empty()
                 || out.truncated
-                || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                || token.is_cancelled()
                 || start.elapsed() > super::search::DEFAULT_BUDGET
             {
                 break;
@@ -1924,6 +1943,7 @@ impl Source {
                 let rows: Vec<_> = out
                     .hits
                     .iter()
+                    .take_while(|_| !token.is_cancelled())
                     .filter_map(|h| pack.get_file_index(&h.path))
                     .collect();
                 self.search_scoped(
@@ -1934,8 +1954,12 @@ impl Source {
                     },
                 )
             } else {
-                let candidates: std::collections::HashSet<_> =
-                    out.hits.iter().map(|h| h.path.as_str()).collect();
+                let candidates: std::collections::HashSet<_> = out
+                    .hits
+                    .iter()
+                    .take_while(|_| !token.is_cancelled())
+                    .map(|h| h.path.as_str())
+                    .collect();
                 self.search_scoped(
                     req,
                     SearchScope {
@@ -1945,6 +1969,8 @@ impl Source {
                 )
             };
         }
+        #[cfg(test)]
+        super::search::timing::mark("cleanup");
         if let Some(pin) = str_pin {
             drop(pin);
             match self {
@@ -1952,6 +1978,11 @@ impl Source {
                 Self::Protected(a) => a.restore_string_budget(),
                 _ => {}
             }
+        }
+        // A cancellation between layers must not expose the previous layer's
+        // unfiltered matches, including after restoring the interactive budget.
+        if token.is_cancelled() {
+            return SearchOutcome::cancelled(start);
         }
         if out.timed_out || start.elapsed() > super::search::DEFAULT_BUDGET {
             out.timed_out = true;

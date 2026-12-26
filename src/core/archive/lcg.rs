@@ -90,9 +90,27 @@ pub fn core_sequential(buf: &mut [u8], constant: u32, mut state: u32) -> u32 {
     state
 }
 
+thread_local! {
+    static SERIAL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A lazy initializer may hold a gate that other pool workers need. Nested
+/// Rayon work could then steal a task waiting on that very gate. Limit the
+/// scheduling change to reads under the gate, including non-worker callers.
+pub(super) fn serial_read<T>(read: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SERIAL_READ.set(self.0);
+        }
+    }
+    let _restore = Restore(SERIAL_READ.replace(true));
+    read()
+}
+
 /// Core LCG XOR stream transform (in-place). Uses jump-ahead `rayon` chunking for buffers >= 1 MiB.
 pub fn core(buf: &mut [u8], constant: u32, state: u32) -> u32 {
-    if buf.len() < PARALLEL_THRESHOLD {
+    if buf.len() < PARALLEL_THRESHOLD || SERIAL_READ.get() {
         return core_sequential(buf, constant, state);
     }
     let total_words = (buf.len() >> 2) as u64;
@@ -140,9 +158,9 @@ pub fn decrypt_guard(buf: &mut [u8]) {
 }
 
 #[derive(Clone, Copy)]
-enum InflateMode {
+enum InflateMode<'a> {
     SizeHint,
-    Bounded,
+    Bounded(Option<&'a dyn Fn() -> bool>),
     Complete,
 }
 
@@ -150,7 +168,7 @@ fn inflate_stream_into(
     input: &[u8],
     zlib_header: bool,
     expected_size: usize,
-    mode: InflateMode,
+    mode: InflateMode<'_>,
     decomp: &mut Decompress,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
@@ -181,10 +199,21 @@ fn inflate_stream_into(
             };
             out.reserve(grow);
         }
+        // A single large string table can otherwise occupy the decoder for
+        // an entire cancellation interval. Retain the stream and output buffer;
+        // only limit the compressed input offered per call for cancellable reads.
+        let mut remaining = &input[in_pos..];
+        if let InflateMode::Bounded(Some(active)) = mode {
+            if !active() {
+                out.clear();
+                return Err("已取消解压".into());
+            }
+            remaining = &remaining[..remaining.len().min(32 * 1024)];
+        }
         let before_in = decomp.total_in();
         let before_out = decomp.total_out();
         let status = decomp
-            .decompress_vec(&input[in_pos..], out, FlushDecompress::None)
+            .decompress_vec(remaining, out, FlushDecompress::None)
             .map_err(|e| format!("zlib inflate 失败: {e}"))?;
         let consumed = (decomp.total_in() - before_in) as usize;
         let produced = (decomp.total_out() - before_out) as usize;
@@ -211,7 +240,7 @@ fn inflate_stream(
     input: &[u8],
     zlib_header: bool,
     expected_size: usize,
-    mode: InflateMode,
+    mode: InflateMode<'_>,
 ) -> Result<Vec<u8>, String> {
     let mut decomp = Decompress::new(zlib_header);
     let mut out = Vec::new();
@@ -234,6 +263,16 @@ pub fn zlib_decompress_into(
     decomp: &mut Decompress,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    zlib_decompress_into_while(data, expected_size, decomp, out, None)
+}
+
+pub(super) fn zlib_decompress_into_while(
+    data: &[u8],
+    expected_size: usize,
+    decomp: &mut Decompress,
+    out: &mut Vec<u8>,
+    active: Option<&dyn Fn() -> bool>,
+) -> Result<(), String> {
     if data.len() < 6 {
         return Err("压缩数据长度不足".into());
     }
@@ -244,7 +283,7 @@ pub fn zlib_decompress_into(
         &data[2..],
         false,
         expected_size,
-        InflateMode::Bounded,
+        InflateMode::Bounded(active),
         decomp,
         out,
     )
@@ -362,4 +401,38 @@ pub fn zlib_decompress_checked(data: &[u8], expected_size: usize) -> Result<Vec<
         Ok(v) => Ok(v),
         Err(_) => inflate_stream(&data[2..], false, expected_size, InflateMode::Complete),
     }
+}
+
+#[cfg(test)]
+pub(super) fn serial_read_active() -> bool {
+    SERIAL_READ.get()
+}
+
+#[test]
+fn interrupted_inflate_drops_partial_data_and_can_reuse_decoder() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::{cell::Cell, io::Write};
+    let raw = b"abc123".repeat(40_000);
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::none());
+    encoder.write_all(&raw).unwrap();
+    let data = encoder.finish().unwrap();
+    let mut decoder = Decompress::new(true);
+    let mut out = Vec::new();
+    let calls = Cell::new(0);
+    let active = || {
+        calls.set(calls.get() + 1);
+        calls.get() < 3
+    };
+    assert!(
+        zlib_decompress_into_while(&data, raw.len(), &mut decoder, &mut out, Some(&active))
+            .is_err()
+    );
+    assert_eq!(calls.get(), 3);
+    assert!(out.is_empty());
+    zlib_decompress_into_while(&data, raw.len(), &mut decoder, &mut out, Some(&|| true)).unwrap();
+    assert_eq!(out, raw);
+    assert!(
+        zlib_decompress_into_while(&data, raw.len() - 1, &mut decoder, &mut out, Some(&|| true))
+            .is_err()
+    );
 }

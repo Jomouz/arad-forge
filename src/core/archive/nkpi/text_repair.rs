@@ -596,6 +596,14 @@ pub(crate) fn for_each_repaired_wide_entry(
 }
 
 pub(crate) fn repair_korean_string_table(path: &str, text: &str) -> Option<String> {
+    repair_table_checked(path, text, Default::default())
+}
+
+pub(crate) fn repair_table_checked(
+    path: &str,
+    text: &str,
+    cancel: crate::core::archive::search::SearchCancel<'_>,
+) -> Option<String> {
     let lower = path.as_bytes();
     let is_kor_str = (lower.len() >= 8
         && lower[lower.len() - 8..].eq_ignore_ascii_case(b".kor.str"))
@@ -608,6 +616,7 @@ pub(crate) fn repair_korean_string_table(path: &str, text: &str) -> Option<Strin
     let mut strong = 0;
     let mut in_entry = false;
     for line in lines.clone() {
+        cancel.check().ok()?;
         if let Some(value) = table_value_or_continuation(line, &mut in_entry)
             && let Entry::Vacant(entry) = candidates.entry(value)
         {
@@ -623,6 +632,7 @@ pub(crate) fn repair_korean_string_table(path: &str, text: &str) -> Option<Strin
     let mut repaired = String::with_capacity(text.len());
     let mut in_entry = false;
     for line in lines {
+        cancel.check().ok()?;
         if let Some(value) = table_value_or_continuation(line, &mut in_entry)
             && let Some(Some(candidate)) = candidates.get(value)
         {

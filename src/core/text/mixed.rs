@@ -7,14 +7,16 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
 use crate::core::text::detect::{
-    is_kr_symbol_pair, score_decoded_slice, score_slice_for_encoding, starts_dbcs_pair,
+    is_common_hangul, is_kr_symbol_pair, score_decoded_slice, score_slice_for_encoding,
+    starts_dbcs_pair,
 };
 use crate::core::text::encoding::TextEncoding;
 
@@ -61,21 +63,23 @@ fn non_ascii_span(text: &str) -> Option<Range<usize>> {
     Some(first..last + 1)
 }
 
-#[derive(Clone, Copy)]
-enum PathHint {
-    Script(Option<TextEncoding>),
+enum PathHint<'a> {
+    Script {
+        encoding: Option<TextEncoding>,
+        korean_comments: Option<Box<KoreanComments<'a>>>,
+    },
     StringTable(StrFileProfile),
 }
 
-impl PathHint {
-    fn encoding(self) -> Option<TextEncoding> {
+impl PathHint<'_> {
+    fn encoding(&self) -> Option<TextEncoding> {
         match self {
-            Self::Script(encoding) => encoding,
+            Self::Script { encoding, .. } => *encoding,
             Self::StringTable(profile) => Some(profile.encoding),
         }
     }
 
-    fn prefers_gbk_comment(self, comment: &str) -> bool {
+    fn prefers_gbk_comment(&self, comment: &str) -> bool {
         matches!(self, Self::StringTable(profile) if profile.localized_gbk)
             && is_placeholder_comment(comment)
     }
@@ -107,7 +111,7 @@ pub fn decode_text_fast(path_lower: &str, bytes: &[u8], codec: TextCodec) -> Str
     let bytes = grids.as_ref().map_or(bytes, |grids| &grids.bytes);
     decode_mixed_text(
         bytes,
-        effective_path_hint(path_lower, bytes, codec.base),
+        &effective_path_hint(path_lower, bytes, codec.base),
         codec,
     )
 }
@@ -132,7 +136,7 @@ pub(crate) fn map_str_chunks<T: Send>(
         str_chunks(source)
             .into_par_iter()
             .enumerate()
-            .map(|(i, chunk)| match hint {
+            .map(|(i, chunk)| match &hint {
                 Some(hint) => parse(&decode_mixed_text(chunk, hint, codec), i == 0),
                 None => parse(
                     std::str::from_utf8(chunk).expect("complete UTF-8 lines"),
@@ -183,14 +187,18 @@ pub(crate) fn decode_text_prefix<'a>(
     if prefix.is_ascii() || whole_file_utf8(path, bytes).is_some() {
         return Cow::Borrowed(std::str::from_utf8(prefix).unwrap());
     }
+    // Legacy grid conversion is length preserving. Keep an editor-consistent
+    // view of complete lines even if a grid literal spans the prefix boundary.
+    let grids = super::greed::normalize_plain(path, bytes);
+    let bytes = grids.as_ref().map_or(bytes, |grids| &grids.bytes);
     Cow::Owned(decode_mixed_text(
-        prefix,
-        effective_path_hint(path, bytes, codec.base),
+        &bytes[..prefix.len()],
+        &effective_path_hint(path, bytes, codec.base),
         codec,
     ))
 }
 
-fn decode_mixed_text(bytes: &[u8], hint: PathHint, codec: TextCodec) -> String {
+fn decode_mixed_text(bytes: &[u8], hint: &PathHint<'_>, codec: TextCodec) -> String {
     decode_mixed_chunk(bytes, hint, codec).0
 }
 
@@ -212,7 +220,7 @@ fn plain_str_value(line: &[u8]) -> Option<(&str, &[u8])> {
 
 fn decode_mixed_chunk(
     bytes: &[u8],
-    hint: PathHint,
+    hint: &PathHint<'_>,
     codec: TextCodec,
 ) -> (String, Vec<TextEncoding>, usize) {
     let mut out = String::with_capacity(bytes.len());
@@ -298,7 +306,7 @@ fn str_chunks(mut bytes: &[u8]) -> Vec<&[u8]> {
 
 fn decode_large_str(
     bytes: &[u8],
-    hint: PathHint,
+    hint: &PathHint<'_>,
     codec: TextCodec,
     active: impl Fn() -> bool + Sync,
 ) -> Option<DecodedText> {
@@ -392,17 +400,17 @@ pub(crate) fn decode_text_file_while(
     }
 
     if let Some(grids) = super::greed::normalize_plain(path_lower, bytes) {
-        let hint = effective_path_hint(path_lower, &grids.bytes, codec.base);
+        let hint = &effective_path_hint(path_lower, &grids.bytes, codec.base);
         return Some(decode_mixed_serial(&grids.bytes, hint, codec));
     }
-    let hint = effective_path_hint(path_lower, bytes, codec.base);
+    let hint = &effective_path_hint(path_lower, bytes, codec.base);
     if use_str_chunks(path_lower, bytes) {
         return decode_large_str(bytes, hint, codec, active);
     }
     Some(decode_mixed_serial(bytes, hint, codec))
 }
 
-fn decode_mixed_serial(bytes: &[u8], hint: PathHint, codec: TextCodec) -> DecodedText {
+fn decode_mixed_serial(bytes: &[u8], hint: &PathHint<'_>, codec: TextCodec) -> DecodedText {
     let mut out = String::with_capacity(bytes.len());
     let mut encodings_used: Vec<TextEncoding> = Vec::new();
     let mut escaped_bytes = 0usize;
@@ -493,7 +501,7 @@ fn encode_mixed_text(
     codec: TextCodec,
     original: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let hint = effective_path_hint(path_lower, original, codec.base);
+    let hint = &effective_path_hint(path_lower, original, codec.base);
     let mut originals = Vec::new();
     let mut original_lines = HashMap::new();
     let segment_cache = OnceCell::new();
@@ -603,7 +611,7 @@ fn first_readback_mismatch(
         });
     }
 
-    let hint = effective_path_hint(path, bytes, codec.base);
+    let hint = &effective_path_hint(path, bytes, codec.base);
     let (mut used, mut escaped) = (Vec::new(), 0);
     let mut remaining = bytes;
     let mut line_no = 1;
@@ -804,11 +812,177 @@ fn contains_raw_pua_utf8(bytes: &[u8]) -> bool {
         .any(|w| w[0] == 0xEF && (0x9C..=0x9F).contains(&w[1]) && (0x80..=0xBF).contains(&w[2]))
 }
 
-fn effective_path_hint(path_lower: &str, bytes: &[u8], fallback: TextEncoding) -> PathHint {
+// Bound the extra work on prefix reads and ignore partial lines, quoted // and marked GBK.
+fn script_comments(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while start < bytes.len() {
+            let (line, _, next) = split_next_line_bytes(bytes, start);
+            start = next;
+            if line.is_ascii() || !line.contains(&b'/') {
+                continue;
+            }
+            if let Some((SegKind::Comment, range)) = tokenize_line_ranges(line, true).pop() {
+                let comment = line[range].trim_ascii();
+                if !comment.is_ascii() && !comment.starts_with(GBK_MARKER) {
+                    return Some(comment);
+                }
+            }
+        }
+        None
+    })
+}
+
+fn strong_korean_comment(raw: &[u8]) -> bool {
+    let kr = TextEncoding::KR;
+    let Some(text) = kr
+        .rs_encoding()
+        .decode_without_bom_handling_and_without_replacement(raw)
+    else {
+        return false;
+    };
+    if !plausible(kr, raw, &text)
+        || text
+            .chars()
+            .filter(|&c| is_common_hangul(c))
+            .take(3)
+            .count()
+            < 3
+    {
+        return false;
+    }
+    let score = score_decoded_slice(raw, kr, &text).0;
+    [TextEncoding::CN, TextEncoding::JP, TextEncoding::TW]
+        .into_iter()
+        .all(|enc| score > score_slice_for_encoding(raw, enc).0 + 6.0)
+        && kr.rs_encoding().encode(&text).0.as_ref() == raw
+}
+
+// Rare short labels need a longer attested comment. Index complete prefixes
+// only on the first ambiguous label, not once per line. Borrow the bytes and
+// keep the index local to this file, including when decoding an edited line.
+const MAX_LABEL_BYTES: usize = 128;
+
+struct KoreanComments<'a> {
+    sample: &'a [u8],
+    prefixes: OnceLock<HashSet<&'a [u8]>>,
+}
+
+impl KoreanComments<'_> {
+    fn has_longer_note(&self, label: &[u8]) -> bool {
+        self.prefixes
+            .get_or_init(|| {
+                let mut labels = HashSet::new();
+                for note in script_comments(self.sample) {
+                    if !note.iter().any(u8::is_ascii_alphabetic) || !strong_korean_comment(note) {
+                        continue;
+                    }
+                    for (i, byte) in note.iter().take(MAX_LABEL_BYTES + 1).enumerate() {
+                        if byte.is_ascii_whitespace() && i > 0 && !note[i - 1].is_ascii_whitespace()
+                        {
+                            labels.insert(&note[..i]);
+                        }
+                    }
+                }
+                labels
+            })
+            .contains(label)
+    }
+}
+
+fn korean_comment_sample(bytes: &[u8]) -> Option<Box<KoreanComments<'_>>> {
+    const LIMIT: usize = 64 * 1024;
+    let sample = if bytes.len() > LIMIT {
+        &bytes[..memchr::memrchr2(b'\r', b'\n', &bytes[..LIMIT])?]
+    } else {
+        bytes
+    };
+    memchr::memmem::find(sample, b"//")?;
+    let mut distinct = Vec::new();
+    let mut total = 0;
+    for raw in script_comments(sample).take(64) {
+        // A UTF-8 note cannot receive the legacy tie-breaker below. It should
+        // neither establish nor dilute the evidence for ambiguous DBCS notes.
+        if std::str::from_utf8(raw).is_ok() {
+            continue;
+        }
+        total += 1;
+        if strong_korean_comment(raw) && !distinct.contains(&raw) {
+            distinct.push(raw);
+        }
+    }
+    (distinct.len() >= 2 && distinct.len() * 3 >= total).then(|| {
+        Box::new(KoreanComments {
+            sample,
+            prefixes: OnceLock::new(),
+        })
+    })
+}
+
+// Short KS X 1001 words overlap ordinary GBK. Only break near ties in a
+// Korean comment context. Rare words need the same label in a longer note.
+fn comment_bonus(
+    notes: &KoreanComments<'_>,
+    raw: &[u8],
+    text: &str,
+    leading_cn: Option<&str>,
+) -> f64 {
+    if raw.len() > MAX_LABEL_BYTES
+        || std::str::from_utf8(raw).is_ok()
+        || raw.trim_ascii_start().starts_with(GBK_MARKER)
+    {
+        return 0.0;
+    }
+    let mut count = 0;
+    let mut common = 0;
+    for c in text.chars().filter(|c| !c.is_ascii()) {
+        if !('가'..='힣').contains(&c) {
+            return 0.0;
+        }
+        count += 1;
+        common += usize::from(is_common_hangul(c));
+    }
+    if !(2..=4).contains(&count) || !plausible(TextEncoding::KR, raw, text) {
+        return 0.0;
+    }
+    // These short localized field labels also decode to common individual
+    // Hangul syllables. File-level evidence alone must not flip a valid label.
+    let label = raw.trim_ascii();
+    const FIELD_LABELS: &[&str] = &[
+        "技能", "全部", "价格", "攻击", "防御", "力量", "属性", "重量", "等级", "数量", "名称",
+        "类型", "装备", "职业", "速度", "时间", "状态", "生命", "魔法", "物理", "说明", "效果",
+        "伤害", "武器", "任务", "道具", "角色", "怪物",
+    ];
+    if leading_cn.is_some_and(|cn| FIELD_LABELS.contains(&cn.trim_matches(|c: char| c.is_ascii())))
+    {
+        return 0.0;
+    }
+    if common * 4 >= count * 3 {
+        return 3.0;
+    }
+    if label.iter().any(u8::is_ascii_alphabetic) && notes.has_longer_note(label) {
+        return 12.0;
+    }
+    0.0
+}
+
+fn effective_path_hint<'a>(
+    path_lower: &str,
+    bytes: &'a [u8],
+    fallback: TextEncoding,
+) -> PathHint<'a> {
     if path_lower.ends_with(".str") {
         return PathHint::StringTable(detect_str_file_profile(path_lower, bytes, fallback));
     }
-    PathHint::Script(path_encoding_hint(path_lower))
+    let encoding = path_encoding_hint(path_lower);
+    let korean_comments = match encoding.unwrap_or(fallback) {
+        TextEncoding::CN | TextEncoding::JP => korean_comment_sample(bytes),
+        _ => None,
+    };
+    PathHint::Script {
+        encoding,
+        korean_comments,
+    }
 }
 
 fn path_encoding_hint(path_lower: &str) -> Option<TextEncoding> {
@@ -962,7 +1136,7 @@ fn tokenize_line_ranges(bytes: &[u8], skip_dbcs_trail: bool) -> Vec<(SegKind, Ra
 
 fn decode_line_bytes<'a>(
     line: &'a [u8],
-    hint: PathHint,
+    hint: &PathHint<'_>,
     codec: TextCodec,
     encodings_used: &mut Vec<TextEncoding>,
     escaped_bytes: &mut usize,
@@ -1000,7 +1174,7 @@ fn decode_line_bytes<'a>(
 fn decode_segment<'a>(
     kind: SegKind,
     seg: &'a [u8],
-    hint: PathHint,
+    hint: &PathHint<'_>,
     codec: TextCodec,
     encodings_used: &mut Vec<TextEncoding>,
     escaped_bytes: &mut usize,
@@ -1041,6 +1215,24 @@ fn decode_segment<'a>(
             (1, _, _) => 0.6,
             _ => 0.0,
         };
+        let bias = bias
+            + match (enc, kind, hint) {
+                (
+                    TextEncoding::KR,
+                    SegKind::Comment,
+                    PathHint::Script {
+                        korean_comments: Some(sample),
+                        ..
+                    },
+                ) => {
+                    let leading_cn = match &best {
+                        Some((TextEncoding::CN, cn, _)) => Some(cn.as_ref()),
+                        _ => None,
+                    };
+                    comment_bonus(sample, seg, &cow, leading_cn)
+                }
+                _ => 0.0,
+            };
         // Skip plausibility and reverse conversion if even the maximum bonus
         // cannot beat an already byte-verified candidate. Ties keep the first.
         const PLAUSIBLE_BONUS: f64 = 1.5;
@@ -1209,11 +1401,11 @@ impl<'a> OriginalSegment<'a> {
     }
 }
 
-fn original_line_segments(
-    raw: &[u8],
-    hint: PathHint,
+fn original_line_segments<'a>(
+    raw: &'a [u8],
+    hint: &PathHint<'_>,
     codec: TextCodec,
-) -> Vec<OriginalSegment<'_>> {
+) -> Vec<OriginalSegment<'a>> {
     let mut used = Vec::new();
     tokenize_line_ranges(raw, true)
         .into_iter()
@@ -1236,7 +1428,7 @@ fn original_line_segments(
 fn encode_line_str<'a>(
     line: &str,
     line_no: usize,
-    hint: PathHint,
+    hint: &PathHint<'_>,
     codec: TextCodec,
     local: &[OriginalSegment<'_>],
     original_segments: &impl Fn() -> &'a OriginalSegments<'a>,
@@ -1365,7 +1557,7 @@ fn segment_matches(
     kind: SegKind,
     text: &str,
     bytes: &[u8],
-    hint: PathHint,
+    hint: &PathHint<'_>,
     codec: TextCodec,
 ) -> bool {
     decode_segment(kind, bytes, hint, codec, &mut Vec::new(), &mut 0) == text
@@ -1375,7 +1567,7 @@ fn encode_new_segment(
     kind: SegKind,
     seg: &str,
     line_no: usize,
-    hint: PathHint,
+    hint: &PathHint<'_>,
     codec: TextCodec,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
@@ -1421,6 +1613,232 @@ fn encode_new_segment(
 #[cfg(test)]
 mod prefix_tests {
     use super::*;
+
+    #[test]
+    fn korean_notes_disambiguate_short_labels_but_not_literals_or_marked_text() {
+        let codec = TextCodec {
+            base: TextEncoding::CN,
+            comment: TextEncoding::CN,
+        };
+        let path = "sample.act";
+        let mut raw = b"`\xb9\xab\xb0\xd4` // \xb9\xab\xb0\xd4\r\n".to_vec();
+        let first = raw.len();
+        assert_eq!(decode_text_fast(path, &raw, codec), "`公霸` // 公霸\r\n");
+        let notes = "// 사용 가능 캐릭터 목록의 시작\n// 마법 공격력 증가 수치\n// animation 옵션 (방향 고정)\n";
+        raw.extend_from_slice(&encoding_rs::EUC_KR.encode(notes).0);
+        raw.extend_from_slice(b"// animation \xbf\xc9\xbc\xc7\n// \xc8\xad\xbc\xd3\xbc\xba\n@GBK936@\xb9\xab\xb0\xd4\n");
+        raw.extend_from_slice(&encoding_rs::GBK.encode("// 中文说明：攻击力\n").0);
+        let expected = format!(
+            "`公霸` // 무게\r\n{notes}// animation 옵션\n// 화속성\n@GBK936@公霸\n// 中文说明：攻击力\n"
+        );
+        let decoded = decode_text_file(path, &raw, codec);
+        assert_eq!(decoded.text, expected);
+        assert_eq!(decode_text_fast(path, &raw, codec), expected);
+        assert_eq!(
+            decode_text_prefix(path, &raw, codec, first),
+            "`公霸` // 무게\r\n"
+        );
+        assert_eq!(encode_text_file(path, &expected, codec, &raw).unwrap(), raw);
+        let edit = expected.replace("animation", "motion");
+        let written = encode_text_file(path, &edit, codec, &raw).unwrap();
+        assert_eq!(decode_text_fast(path, &written, codec), edit);
+        while let Some(i) = memchr::memmem::find(&raw, b"animation") {
+            raw.splice(i..i + 9, b"motion".iter().copied());
+        }
+        assert_eq!(written, raw);
+    }
+
+    #[test]
+    fn korean_context_does_not_override_localized_gbk_labels() {
+        let codec = TextCodec {
+            base: TextEncoding::CN,
+            comment: TextEncoding::CN,
+        };
+        let labels = "// 技能\n// 全部\n// 价格\n";
+        let notes = "// 사용 가능 캐릭터 목록의 시작\n// 마법 공격력 증가 수치\n// 무게\n";
+        let mut raw = encoding_rs::GBK.encode(labels).0.into_owned();
+        let end = raw.len();
+        raw.extend_from_slice(&encoding_rs::EUC_KR.encode(notes).0);
+        let expected = format!("{labels}{notes}");
+        let path = "mixed.equ";
+        assert_eq!(decode_text_prefix(path, &raw, codec, end), labels);
+        assert_eq!(decode_text_fast(path, &raw, codec), expected);
+        assert_eq!(decode_text_file(path, &raw, codec).text, expected);
+        assert_eq!(encode_text_file(path, &expected, codec, &raw).unwrap(), raw);
+    }
+
+    #[test]
+    fn repeated_literals_cannot_hide_a_later_attested_comment_prefix() {
+        let codec = TextCodec {
+            base: TextEncoding::CN,
+            comment: TextEncoding::CN,
+        };
+        let repeated = "`animation 옵션`\n".repeat(40);
+        let notes =
+            "// animation 옵션\n// 사용 가능 캐릭터 목록의 시작\n// animation 옵션 (방향 고정)\n";
+        let raw = encoding_rs::EUC_KR
+            .encode(&format!("{repeated}{notes}"))
+            .0
+            .into_owned();
+        assert!(decode_text_fast("mixed.act", &raw, codec).ends_with(notes));
+    }
+
+    #[test]
+    fn quoted_slashes_and_duplicate_comments_are_not_independent_evidence() {
+        let notes = "`// 사용 가능 캐릭터 목록의 시작`\n// 마법 공격력 증가 수치\n// 마법 공격력 증가 수치\n// 무게\n";
+        let raw = encoding_rs::EUC_KR.encode(notes).0;
+        assert!(korean_comment_sample(&raw).is_none());
+        let jp = TextCodec {
+            base: TextEncoding::JP,
+            comment: TextEncoding::KR,
+        };
+        let mut bytes = encoding_rs::SHIFT_JIS
+            .encode("// 中択一\n`攻撃力`\n")
+            .0
+            .into_owned();
+        bytes.extend_from_slice(
+            &encoding_rs::EUC_KR
+                .encode("// 사용 가능 캐릭터 목록의 시작\n// 마법 공격력 증가 수치\n// 삶의 무게\n")
+                .0,
+        );
+        let decoded = decode_text_fast("test.qst", &bytes, jp);
+        assert!(decoded.starts_with("// 中択一\n`攻撃力`\n"), "{decoded}");
+        assert!(decoded.ends_with("// 삶의 무게\n"));
+        assert_eq!(
+            encode_text_file("test.qst", &decoded, jp, &bytes).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn one_strong_note_and_utf8_do_not_establish_a_legacy_language() {
+        let mut raw = encoding_rs::SHIFT_JIS
+            .encode("// 消費アイテムの数\n")
+            .0
+            .into_owned();
+        raw.extend_from_slice(
+            &encoding_rs::EUC_KR
+                .encode("// 삶의 무게\n// 장착 가능한 무기 종류\n")
+                .0,
+        );
+        raw.extend_from_slice("// キャラクターの名前\n".as_bytes());
+        assert!(korean_comment_sample(&raw).is_none());
+    }
+
+    // Expected text and the source code page of each fragment are independent
+    // labels. A byte round trip alone would also pass for reversible mojibake.
+    #[test]
+    fn labelled_multilingual_scripts_agree_across_readers_and_edits() {
+        use TextEncoding::{CN, JP, KR, UTF8};
+        let check = |path: &str, base, comment, fragments: &[(TextEncoding, &str)]| {
+            let codec = TextCodec { base, comment };
+            let mut raw = Vec::new();
+            let mut expected = String::new();
+            let mut lines = Vec::new();
+            for &(encoding, text) in fragments {
+                let (bytes, _, errors) = encoding.rs_encoding().encode(text);
+                assert!(!errors, "{encoding:?}: {text}");
+                raw.extend_from_slice(&bytes);
+                expected.push_str(text);
+                if text.ends_with('\n') {
+                    lines.push((raw.len(), expected.len()));
+                }
+            }
+            let decoded = decode_text_file(path, &raw, codec);
+            assert_eq!(decoded.text, expected, "editor: {path}");
+            assert_eq!(
+                decode_text_fast(path, &raw, codec),
+                expected,
+                "search: {path}"
+            );
+            for (end, text_end) in lines {
+                assert_eq!(
+                    decode_text_prefix(path, &raw, codec, end),
+                    &expected[..text_end],
+                    "prefix: {path} at {end}"
+                );
+            }
+            assert_eq!(encode_text_file(path, &expected, codec, &raw).unwrap(), raw);
+            // Change just the first numeric operand on a line with legacy text.
+            let edit = expected.replacen("[level] 1", "[level] 2", 1);
+            let written = encode_text_file(path, &edit, codec, &raw).unwrap();
+            assert!(raw.starts_with(b"[level] 1"));
+            raw[8] = b'2';
+            assert_eq!(written, raw, "unchanged bytes: {path}");
+            assert_eq!(decode_text_fast(path, &written, codec), edit);
+        };
+        check(
+            "labels.equ",
+            CN,
+            CN,
+            &[
+                (CN, "[level] 1 `攻击力` // 技能\r\n"),
+                (CN, "[cost] // 价格\r\n"),
+                (KR, "[weight] // 무게\r\n"),
+                (KR, "// 사용 가능 캐릭터 목록의 시작\r\n"),
+                (KR, "// 마법 공격력 증가 수치\r\n"),
+                (KR, "// 화속성\r\n"),
+                (UTF8, "// 技能等级上限\r\n"),
+            ],
+        );
+        check(
+            "notes.qst",
+            JP,
+            KR,
+            &[
+                (JP, "[level] 1 `攻撃力` "),
+                (KR, "// 삶의 무게\n"),
+                (JP, "[name] `スキルの説明`\n"),
+                (JP, "// 消費アイテムの数\n"),
+                (CN, "@GBK936@物理攻击力\n"),
+                (UTF8, "// キャラクターの名前\n"),
+                (KR, "// 마법 공격력 증가 수치\n"),
+                (KR, "// 장착 가능한 무기 종류"),
+            ],
+        );
+        check(
+            "dialog.act",
+            CN,
+            KR,
+            &[
+                (CN, "[level] 1 `物品名称` "),
+                (KR, "// 장비를 사용할 수 있는 레벨\n"),
+                (CN, "`https://example.invalid/物品` "),
+                (KR, "// animation 옵션\n"),
+                (KR, "// animation 옵션 (방향 고정)\n"),
+                (UTF8, "// 使用前请确认数量\n"),
+                (CN, "@GBK936@技能说明\n"),
+            ],
+        );
+        check(
+            "skills.skl",
+            KR,
+            KR,
+            &[
+                (KR, "[level] 1 `마법 공격력` // 최대 레벨\n"),
+                (UTF8, "[name] `氷の魔法`\n"),
+                (CN, "@GBK936@冰属性攻击\n"),
+                (KR, "// 스킬을 시전하는 시간\n"),
+                (UTF8, "// 魔法攻击力增加\n"),
+            ],
+        );
+    }
+
+    #[test]
+    fn grid_prefix_uses_the_same_alphabet_as_the_editor() {
+        let codec = TextCodec {
+            base: TextEncoding::JP,
+            comment: TextEncoding::KR,
+        };
+        let raw = b"[greed]\n`\xa6\xab\n\xa6\xda`\n";
+        for path in ["test.dgn", "test.map"] {
+            assert_eq!(decode_text_prefix(path, raw, codec, 12), "[greed]\n`AA\n");
+            assert_eq!(
+                decode_text_prefix(path, raw, codec, raw.len()),
+                decode_text_file(path, raw, codec).text
+            );
+        }
+    }
 
     #[test]
     fn ascii_tables_preserve_line_endings_and_no_encoding_hint() {
@@ -1480,7 +1898,7 @@ mod prefix_tests {
                 bytes.extend_from_slice(b"\r\n");
             }
         }
-        let hint = effective_path_hint(path, &bytes, codec.base);
+        let hint = &effective_path_hint(path, &bytes, codec.base);
         let reference = decode_mixed_serial(&bytes, hint, codec);
         let (text, encodings, escaped) = decode_mixed_chunk(&bytes, hint, codec);
         assert_eq!(text, reference.text);
@@ -1522,7 +1940,7 @@ mod prefix_tests {
         bytes.extend_from_slice(b"last>\xff");
         assert!(str_chunks(&bytes).len() > 1);
 
-        let hint = effective_path_hint(path, &bytes, codec.base);
+        let hint = &effective_path_hint(path, &bytes, codec.base);
         let serial = decode_mixed_serial(&bytes, hint, codec);
         assert_eq!(
             map_str_chunks(path, &bytes, codec, |part, _| part.to_owned())
@@ -1576,8 +1994,11 @@ mod prefix_tests {
         bytes.extend_from_slice(&b"entry>value\r\n".repeat(24000));
         bytes.extend_from_slice(line.as_bytes());
         assert!(str_chunks(&bytes).len() > 2);
-        let serial =
-            decode_mixed_serial(&bytes, effective_path_hint(path, &bytes, codec.base), codec);
+        let serial = decode_mixed_serial(
+            &bytes,
+            &effective_path_hint(path, &bytes, codec.base),
+            codec,
+        );
         let parallel = decode_text_file(path, &bytes, codec);
         assert!(serial.has_ambiguous_bytes);
         assert!(parallel.has_ambiguous_bytes);

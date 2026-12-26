@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use hashbrown::HashTable;
 use rayon::prelude::*;
@@ -14,6 +14,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::core::archive::classic::tables::StringTable;
 use crate::core::archive::crypto::{normalize_archive_path, read_i32_le};
+use crate::core::archive::lcg::serial_read;
+use crate::core::archive::search::{BuildGate, RetryCache, SearchCancel};
 use crate::core::catalog::is_classic_script_magic;
 use crate::core::text::encoding::TextEncoding;
 use crate::core::text::mixed::{GBK_MARKER_STR, TextCodec, decode_text_fast, map_str_chunks};
@@ -141,7 +143,8 @@ fn explicit_fallback_stems<'a>(group_id: i32, stem: &'a str) -> Vec<Cow<'a, str>
     stems
 }
 
-pub(crate) fn scan_str_text_key_hashes(text: &str, out: &mut Vec<u64>) {
+#[cfg(test)]
+fn scan_str_text_key_hashes(text: &str, out: &mut Vec<u64>) {
     let text = text.trim_start_matches('\u{feff}');
     for line in text.split(['\r', '\n']) {
         if line.is_empty() || line.trim_start().starts_with("//") {
@@ -155,6 +158,147 @@ pub(crate) fn scan_str_text_key_hashes(text: &str, out: &mut Vec<u64>) {
     }
 }
 
+pub(crate) struct StrScanJob<'a> {
+    pub path: &'a str,
+    pub offset: usize,
+    pub size: usize,
+    pub utf16: bool,
+    pub hashes: &'a mut Vec<u64>,
+}
+
+/// One read per group, with each output slot borrowed by just one job. A cache
+/// initializer may already have the entire search pool waiting for its result,
+/// so helpers must be independent of Rayon, including inside the group reader.
+pub(crate) fn scan_str_groups(
+    groups: FxHashMap<usize, Vec<StrScanJob<'_>>>,
+    encoding: TextEncoding,
+    cancel: SearchCancel<'_>,
+    read: impl Fn(usize) -> Option<Vec<u8>> + Sync,
+) {
+    if groups.is_empty() || cancel.is_cancelled() {
+        return;
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    let size = |jobs: &[StrScanJob<'_>]| {
+        jobs.iter()
+            .fold(0usize, |sum, job| sum.saturating_add(job.size))
+    };
+    groups.sort_unstable_by_key(|(_, jobs)| size(jobs));
+    // Start the longest jobs first. Bound simultaneous decompressed buffers,
+    // and don't pay thread startup for small archives or a single group.
+    let helpers = if groups.len() > 1 && size(&groups.last().unwrap().1) >= 4 * 1024 * 1024 {
+        std::thread::available_parallelism()
+            .map_or(0, |n| n.get() - 1)
+            .min(2)
+            .min(groups.len() - 1)
+    } else {
+        0
+    };
+    let queue = Mutex::new(groups);
+    let scan = || {
+        serial_read(|| {
+            while !cancel.is_cancelled() {
+                let next = queue.lock().unwrap().pop();
+                let Some((group, jobs)) = next else {
+                    break;
+                };
+                let Some(data) = read(group) else {
+                    continue;
+                };
+                for job in jobs {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    if let Some(raw) = data.get(job.offset..job.offset.saturating_add(job.size)) {
+                        scan_str_raw_key_hashes(
+                            job.path, raw, job.utf16, encoding, job.hashes, cancel,
+                        );
+                    }
+                }
+            }
+        })
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helpers {
+            // If thread creation fails the caller still drains the queue.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, scan);
+        }
+        scan();
+    });
+}
+
+// Decode only the key, never the whole value. Even a table with no line
+// breaks should yield to cancellation. Type 3 is little-endian without a
+// required BOM; ordinary text may carry either BOM.
+fn scan_wide_keys<const BE: bool>(raw: &[u8], out: &mut Vec<u64>, cancel: SearchCancel<'_>) {
+    let unit = |u| {
+        if BE {
+            u16::from_be_bytes(u)
+        } else {
+            u16::from_le_bytes(u)
+        }
+    };
+    let mut units = raw.as_chunks::<2>().0;
+    while units.first().is_some_and(|&u| unit(u) == 0xfeff) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        units = &units[1..];
+    }
+    const BLOCK: usize = 16 * 1024;
+    const MAX_KEY: usize = 128; // Same byte limit as is_str_key_bytes.
+    let mut key_buf = [0u8; MAX_KEY];
+    let mut record = |line: &[[u8; 2]]| {
+        // The parsed table rejects keys over 128 UTF-8 bytes. A UTF-16 unit
+        // contributes at least one UTF-8 byte, including surrogate pairs.
+        let Some(gt) = line
+            .iter()
+            .take(MAX_KEY + 1)
+            .position(|&u| unit(u) == b'>' as u16)
+        else {
+            return;
+        };
+        let key = &line[..gt];
+        let encoding = if BE {
+            encoding_rs::UTF_16BE
+        } else {
+            encoding_rs::UTF_16LE
+        };
+        let decoded;
+        let bytes = if key.iter().all(|&u| unit(u) < 128) {
+            for (dst, &u) in key_buf.iter_mut().zip(key) {
+                *dst = unit(u) as u8;
+            }
+            &key_buf[..gt]
+        } else {
+            decoded = encoding.decode_without_bom_handling(key.as_flattened()).0;
+            if decoded.trim_start().starts_with("//") {
+                return;
+            }
+            decoded.as_bytes()
+        };
+        if !bytes.trim_ascii_start().starts_with(b"//") && is_str_key_bytes(bytes) {
+            out.push(FxBuildHasher.hash_one(bytes));
+        }
+    };
+    let mut start = 0;
+    // A separator or line end is always a full code unit, even if its low
+    // byte also occurs inside a non-ASCII character.
+    for (chunk_idx, chunk) in units.chunks(BLOCK).enumerate() {
+        if cancel.is_cancelled() {
+            return;
+        }
+        for (i, &u) in chunk.iter().enumerate() {
+            if matches!(unit(u), 10 | 13) {
+                let end = chunk_idx * BLOCK + i;
+                record(&units[start..end]);
+                start = end + 1;
+            }
+        }
+    }
+    record(&units[start..]);
+}
+
 /// Fast key-hash scanner over raw `.str` bytes for building `CrossKeyIndex` without decoding CJK
 /// values or running Korean mojibake repair.
 pub(crate) fn scan_str_raw_key_hashes(
@@ -163,70 +307,24 @@ pub(crate) fn scan_str_raw_key_hashes(
     is_utf16_type3: bool,
     base_enc: TextEncoding,
     out: &mut Vec<u64>,
+    cancel: SearchCancel<'_>,
 ) {
-    if raw.is_empty() {
+    if raw.is_empty() || cancel.is_cancelled() {
         return;
     }
     if is_utf16_type3 || raw.starts_with(&[0xFF, 0xFE]) {
-        let body = raw.strip_prefix(&[0xFF, 0xFE]).unwrap_or(raw);
-        let mut units = body.as_chunks::<2>().0;
-        while units.last() == Some(&[0, 0]) {
-            units = &units[..units.len() - 1];
-        }
-        let mut key_buf = Vec::with_capacity(128);
-        let mut pos = 0usize;
-        let mut first_line = true;
-        while pos < units.len() {
-            let start = pos;
-            while pos < units.len() && units[pos] != [b'\r', 0] && units[pos] != [b'\n', 0] {
-                pos += 1;
-            }
-            let mut line_units = &units[start..pos];
-            if pos < units.len() {
-                pos += 1;
-            }
-            if first_line {
-                first_line = false;
-                while line_units.first() == Some(&[0xFF, 0xFE]) {
-                    line_units = &line_units[1..];
-                }
-            }
-            if line_units.is_empty() {
-                continue;
-            }
-            let Some(gt) = line_units.iter().position(|&u| u == [b'>', 0]) else {
-                continue;
-            };
-            let key_units = &line_units[..gt];
-            if key_units.iter().all(|&[lo, hi]| hi == 0 && lo < 0x80) {
-                key_buf.clear();
-                key_buf.extend(key_units.iter().map(|&[lo, _]| lo));
-                if !key_buf.trim_ascii_start().starts_with(b"//") && is_str_key_bytes(&key_buf) {
-                    out.push(FxBuildHasher.hash_one(&key_buf));
-                }
-            } else {
-                let (decoded, _) =
-                    encoding_rs::UTF_16LE.decode_without_bom_handling(line_units.as_flattened());
-                let line = decoded.trim_start_matches('\u{feff}');
-                if !line.trim_start().starts_with("//")
-                    && let Some((key, _)) = line.split_once('>')
-                    && is_str_key_bytes(key.as_bytes())
-                {
-                    out.push(FxBuildHasher.hash_one(key.as_bytes()));
-                }
-            }
-        }
-        return;
+        return scan_wide_keys::<false>(raw, out, cancel);
     }
-    if let Some(body) = raw.strip_prefix(&[0xFE, 0xFF]) {
-        let (decoded, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(body);
-        scan_str_text_key_hashes(&decoded, out);
-        return;
+    if raw.starts_with(&[0xFE, 0xFF]) {
+        return scan_wide_keys::<true>(raw, out, cancel);
     }
 
     let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
     let mut pos = 0usize;
     while pos < body.len() {
+        if cancel.is_cancelled() {
+            return;
+        }
         let end = memchr::memchr2(b'\r', b'\n', &body[pos..]).map_or(body.len(), |rel| pos + rel);
         let line = &body[pos..end];
         pos = if end < body.len() {
@@ -654,7 +752,7 @@ impl LazyStrPlan {
 }
 
 struct CachedStrTable {
-    table: CompactStrTable,
+    table: Arc<CompactStrTable>,
     bytes: usize,
     last_tick: AtomicU64,
 }
@@ -718,9 +816,11 @@ impl LazyStrCache {
     }
 }
 
+// Splitting by hash keeps each sort interruptible between small buckets.
+type KeyBucket = Vec<(u64, u32)>;
 struct CrossKeyIndex {
     paths: Box<[(Option<i32>, Box<str>)]>,
-    entries: Box<[(u64, u32)]>,
+    buckets: Box<[KeyBucket]>,
 }
 
 /// On-demand, byte-budgeted LRU string-link resolver for NKPI and Protected archives.
@@ -731,9 +831,9 @@ pub(crate) struct LazyStringLinks {
     plan: LazyStrPlan,
     clock: AtomicU64,
     bulk_pins: Arc<AtomicUsize>,
-    load_gates: Mutex<FxHashMap<Box<str>, Arc<Mutex<()>>>>,
+    load_gates: Mutex<FxHashMap<Box<str>, Arc<BuildGate>>>,
     cache: RwLock<LazyStrCache>,
-    cross_index: OnceLock<CrossKeyIndex>,
+    cross_index: RetryCache<CrossKeyIndex>,
 }
 
 impl LazyStringLinks {
@@ -749,7 +849,7 @@ impl LazyStringLinks {
             bulk_pins,
             load_gates: Mutex::new(FxHashMap::default()),
             cache: RwLock::new(LazyStrCache::default()),
-            cross_index: OnceLock::new(),
+            cross_index: RetryCache::new(),
         }
     }
 
@@ -783,10 +883,19 @@ impl LazyStringLinks {
         self.clock.fetch_add(1, Ordering::Relaxed)
     }
 
+    // Scan one immutable table outside the LRU lock. Misses on unrelated
+    // paths can then publish without waiting for a full key or value scan.
+    fn cached_table(&self, path: &str) -> Option<Arc<CompactStrTable>> {
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        cache.tables.get(path).map(|entry| Arc::clone(&entry.table))
+    }
+
     fn build_cross_index(
         &self,
         scan_uncached: &impl Fn(&[&str]) -> Vec<Vec<u64>>,
-    ) -> CrossKeyIndex {
+        cancel: SearchCancel<'_>,
+    ) -> Result<CrossKeyIndex, ()> {
+        cancel.check()?;
         let mut seen: FxHashSet<&str> = FxHashSet::default();
         let mut paths: Vec<(Option<i32>, Box<str>)> =
             Vec::with_capacity(self.plan.primary.len() + self.plan.extra_paths.len());
@@ -808,38 +917,43 @@ impl LazyStringLinks {
             }
         }
 
-        let mut entries: Vec<(u64, u32)> = Vec::new();
+        let mut buckets = vec![KeyBucket::new(); 256];
         let mut uncached: Vec<(u32, &str)> = Vec::new();
-        {
-            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            for (idx, (_, path)) in paths.iter().enumerate() {
-                let path_idx = idx as u32;
-                if let Some(cached) = guard.tables.get(path.as_ref()) {
-                    for (k, _) in cached.table.iter() {
-                        entries.push((FxBuildHasher.hash_one(k.as_bytes()), path_idx));
-                    }
-                } else {
-                    uncached.push((path_idx, path.as_ref()));
+        for (idx, (_, path)) in paths.iter().enumerate() {
+            cancel.check()?;
+            let path_idx = idx as u32;
+            if let Some(table) = self.cached_table(path) {
+                for &(start, len, _, _) in &table.entries {
+                    cancel.check()?;
+                    let key = &table.blob[start as usize..start as usize + len as usize];
+                    let hash = FxBuildHasher.hash_one(key);
+                    buckets[hash as u8 as usize].push((hash, path_idx));
                 }
+            } else {
+                uncached.push((path_idx, path.as_ref()));
             }
         }
         if !uncached.is_empty() {
+            cancel.check()?;
             let uncached_paths: Vec<&str> = uncached.iter().map(|&(_, p)| p).collect();
-            let batch = scan_uncached(&uncached_paths);
+            let batch = serial_read(|| scan_uncached(&uncached_paths));
             for ((path_idx, _), hashes) in uncached.into_iter().zip(batch) {
-                entries.reserve(hashes.len());
                 for h in hashes {
-                    entries.push((h, path_idx));
+                    cancel.check()?;
+                    buckets[h as u8 as usize].push((h, path_idx));
                 }
             }
         }
-        entries.sort_unstable();
-        entries.dedup();
-        entries.shrink_to_fit();
-        CrossKeyIndex {
-            paths: paths.into_boxed_slice(),
-            entries: entries.into_boxed_slice(),
+        for bucket in &mut buckets {
+            cancel.check()?;
+            bucket.sort_unstable();
+            bucket.dedup();
+            bucket.shrink_to_fit();
         }
+        Ok(CrossKeyIndex {
+            paths: paths.into_boxed_slice(),
+            buckets: buckets.into_boxed_slice(),
+        })
     }
 
     fn lookup_in_path(
@@ -847,7 +961,9 @@ impl LazyStringLinks {
         path: &str,
         key: &str,
         load_text: &impl Fn(&str) -> Option<String>,
+        cancel: SearchCancel<'_>,
     ) -> Option<String> {
+        cancel.check().ok()?;
         // Fast path: concurrent read-only hit without blocking other reader threads.
         {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
@@ -864,14 +980,15 @@ impl LazyStringLinks {
             if let Some(existing) = gates.get(path) {
                 Arc::clone(existing)
             } else {
-                let g = Arc::new(Mutex::new(()));
+                let g = Arc::new(BuildGate::default());
                 gates.insert(path.into(), Arc::clone(&g));
                 g
             }
         };
 
-        let found = {
-            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep gate cleanup outside the fallible load, even on cancellation.
+        let found = (|| {
+            let _gate = gate.enter(cancel).ok()?;
             let cached_hit = {
                 let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
                 guard.tables.get(path).map(|entry| {
@@ -882,18 +999,22 @@ impl LazyStringLinks {
             if let Some(val) = cached_hit {
                 val
             } else {
-                let table = load_text(path)
-                    .map(|text| CompactStrTable::from_text(&text))
-                    .unwrap_or_default();
+                cancel.check().ok()?;
+                let table = match serial_read(|| load_text(path)) {
+                    Some(text) => parse_str_chunk_checked(&text, true, cancel)?.table,
+                    None => CompactStrTable::default(),
+                };
+                cancel.check().ok()?;
                 let found = table.get(key).map(str::to_owned);
                 let bytes = table.approx_bytes();
                 let tick = self.next_tick();
 
                 let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+                cancel.check().ok()?;
                 if let Some(old) = guard.tables.insert(
                     path.into(),
                     CachedStrTable {
-                        table,
+                        table: Arc::new(table),
                         bytes,
                         last_tick: AtomicU64::new(tick),
                     },
@@ -911,13 +1032,15 @@ impl LazyStringLinks {
 
                 found
             }
-        };
+        })();
 
         {
             let mut gates = self.load_gates.lock().unwrap_or_else(|e| e.into_inner());
+            // Release our reference under the registry lock. Otherwise two
+            // departing waiters can each observe the other and strand the gate.
+            drop(gate);
             if let Some(existing) = gates.get(path)
-                && Arc::ptr_eq(existing, &gate)
-                && Arc::strong_count(existing) == 2
+                && Arc::strong_count(existing) == 1
             {
                 gates.remove(path);
             }
@@ -932,10 +1055,11 @@ impl LazyStringLinks {
         strname: &str,
         load_text: &impl Fn(&str) -> Option<String>,
         scan_uncached: &impl Fn(&[&str]) -> Vec<Vec<u64>>,
+        cancel: SearchCancel<'_>,
     ) -> Option<(String, Option<i32>)> {
         let own_primary = self.plan.primary.get(&strid).map(Box::as_ref);
         if let Some(path) = own_primary
-            && let Some(val) = self.lookup_in_path(path, strname, load_text)
+            && let Some(val) = self.lookup_in_path(path, strname, load_text, cancel)
         {
             return Some((val, None));
         }
@@ -946,18 +1070,22 @@ impl LazyStringLinks {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         for path in own_fallbacks {
-            if let Some(val) = self.lookup_in_path(path, strname, load_text) {
+            cancel.check().ok()?;
+            if let Some(val) = self.lookup_in_path(path, strname, load_text, cancel) {
                 return Some((val, None));
             }
         }
 
         // Deterministic cross-group / extra lookup via a lazily built compact key-hash index.
+        cancel.check().ok()?;
         let cross = self
             .cross_index
-            .get_or_init(|| self.build_cross_index(scan_uncached));
+            .get_or_try_init(cancel, || self.build_cross_index(scan_uncached, cancel))
+            .ok()?;
         let key_hash = FxBuildHasher.hash_one(strname.as_bytes());
-        let start = cross.entries.partition_point(|&(h, _)| h < key_hash);
-        for &(h, path_idx) in &cross.entries[start..] {
+        let bucket = &cross.buckets[key_hash as u8 as usize];
+        let start = bucket.partition_point(|&(h, _)| h < key_hash);
+        for &(h, path_idx) in &bucket[start..] {
             if h != key_hash {
                 break;
             }
@@ -967,13 +1095,39 @@ impl LazyStringLinks {
             {
                 continue;
             }
-            if let Some(val) = self.lookup_in_path(path, strname, load_text) {
+            if let Some(val) = self.lookup_in_path(path, strname, load_text, cancel) {
                 let cross_id = group_tag.filter(|&id| id != strid);
                 return Some((val, cross_id));
             }
         }
 
         None
+    }
+
+    pub(crate) fn lookup_title(
+        &self,
+        id: i32,
+        key: &str,
+        load: impl Fn(&str) -> Option<String>,
+        scan: impl Fn(&[&str]) -> Vec<Vec<u64>>,
+        cancel: SearchCancel<'_>,
+    ) -> Option<String> {
+        let (value, _) = self.lookup_raw(id, key, &load, &scan, cancel)?;
+        let value = clean_str_display_owned(value);
+        if value.trim_ascii() == key
+            && is_numeric_title_key(key)
+            && let Some(primary) = self.plan.primary.get(&id)
+        {
+            for path in self.plan.fallbacks.get(&id).into_iter().flatten() {
+                if same_table_language_variant(primary, path)
+                    && let Some(other) = self.lookup_in_path(path, key, &load, cancel)
+                    && usable_title(key, &other)
+                {
+                    return Some(clean_str_display_owned(other));
+                }
+            }
+        }
+        Some(value)
     }
 
     pub(crate) fn lookup_str_opt(
@@ -983,8 +1137,14 @@ impl LazyStringLinks {
         load_text: impl Fn(&str) -> Option<String>,
         scan_uncached: impl Fn(&[&str]) -> Vec<Vec<u64>>,
     ) -> Option<String> {
-        self.lookup_raw(strid, strname, &load_text, &scan_uncached)
-            .map(|(val, _)| clean_str_display(&val))
+        self.lookup_raw(
+            strid,
+            strname,
+            &load_text,
+            &scan_uncached,
+            Default::default(),
+        )
+        .map(|(val, _)| clean_str_display_owned(val))
     }
 
     #[cfg(feature = "gui")]
@@ -995,7 +1155,13 @@ impl LazyStringLinks {
         load_text: impl Fn(&str) -> Option<String>,
         scan_uncached: impl Fn(&[&str]) -> Vec<Vec<u64>>,
     ) -> String {
-        if let Some((val, cross_id)) = self.lookup_raw(strid, strname, &load_text, &scan_uncached) {
+        if let Some((val, cross_id)) = self.lookup_raw(
+            strid,
+            strname,
+            &load_text,
+            &scan_uncached,
+            Default::default(),
+        ) {
             let clean = clean_str_display(&val);
             return match cross_id {
                 Some(other) => format!("{clean}（来自组 #{other}）"),
@@ -1023,22 +1189,15 @@ impl LazyStringLinks {
             .map(|&path| {
                 let mut local_count = 0usize;
                 let mut local_keys = HashSet::new();
-                let scanned_cached = {
-                    let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = guard.tables.get(path) {
-                        for (k, v) in entry.table.iter() {
-                            let clean = v.strip_prefix(GBK_MARKER_STR).unwrap_or(v);
-                            if matcher.matches(clean) {
-                                local_count += 1;
-                                local_keys.insert(k.to_owned());
-                            }
+                if let Some(table) = self.cached_table(path) {
+                    for (k, v) in table.iter() {
+                        let clean = v.strip_prefix(GBK_MARKER_STR).unwrap_or(v);
+                        if matcher.matches(clean) {
+                            local_count += 1;
+                            local_keys.insert(k.to_owned());
                         }
-                        true
-                    } else {
-                        false
                     }
-                };
-                if !scanned_cached && let Some(text) = load_text(path) {
+                } else if let Some(text) = load_text(path) {
                     local_count += match_str_text_streaming(&text, &matcher, &mut local_keys);
                 }
                 (local_count, local_keys.into_iter().collect())
@@ -1404,6 +1563,24 @@ impl StringView {
         None
     }
 
+    pub(crate) fn lookup_title(&self, id: i32, key: &str) -> Option<String> {
+        let value = self.lookup_str_opt(id, key)?;
+        if value.trim_ascii() == key
+            && is_numeric_title_key(key)
+            && let Some(primary) = self.files.get(&id)
+        {
+            for file in self.fallbacks.get(&id).into_iter().flatten() {
+                if same_table_language_variant(&primary.file_name_lower, &file.file_name_lower)
+                    && let Some(other) = file.entries.get(key)
+                    && usable_title(key, other)
+                {
+                    return Some(clean_str_display(other));
+                }
+            }
+        }
+        Some(value)
+    }
+
     /// Resolves `<strid::strname>`, returning `None` if absent across all tables.
     pub fn lookup_str_opt(&self, strid: i32, strname: &str) -> Option<String> {
         self.lookup_raw(strid, strname)
@@ -1480,6 +1657,39 @@ impl StringView {
             }
         }
         (count, keys)
+    }
+}
+
+// Some localized tables map a numeric title key literally to itself. Only
+// borrow a real title from a language sibling, never from an unrelated group.
+fn is_numeric_title_key(key: &str) -> bool {
+    ["name_", "name2_", "equip_name_"].iter().any(|prefix| {
+        key.strip_prefix(prefix)
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn same_table_language_variant(primary: &str, other: &str) -> bool {
+    let Some((stem, suffix)) = strip_known_str_suffix(primary) else {
+        return false;
+    };
+    strip_known_str_suffix(other)
+        .is_some_and(|(other_stem, other_suffix)| stem == other_stem && suffix != other_suffix)
+}
+
+fn usable_title(key: &str, value: &str) -> bool {
+    let value = value.strip_prefix(GBK_MARKER_STR).unwrap_or(value).trim();
+    !value.is_empty()
+        && value != key
+        && !is_numeric_title_key(value)
+        && !value.contains('\u{fffd}')
+        && !value.starts_with('<')
+}
+
+fn clean_str_display_owned(val: String) -> String {
+    match val.strip_prefix(GBK_MARKER_STR) {
+        Some(clean) => clean.to_owned(),
+        None => val,
     }
 }
 
@@ -1585,6 +1795,11 @@ struct StrChunk {
 }
 
 fn parse_str_chunk(text: &str, first: bool) -> StrChunk {
+    parse_str_chunk_checked(text, first, Default::default()).expect("uncancellable parse")
+}
+
+fn parse_str_chunk_checked(text: &str, first: bool, cancel: SearchCancel<'_>) -> Option<StrChunk> {
+    cancel.check().ok()?;
     let text = if first {
         text.trim_start_matches('\u{feff}')
     } else {
@@ -1594,6 +1809,7 @@ fn parse_str_chunk(text: &str, first: bool) -> StrChunk {
     let mut builder = CompactStrTableBuilder::with_capacity(text.len());
     let mut last_slot: Option<u32> = None;
     for line in text.split(['\r', '\n']) {
+        cancel.check().ok()?;
         if line.is_empty() || line.trim_start().starts_with("//") {
             continue;
         }
@@ -1608,11 +1824,11 @@ fn parse_str_chunk(text: &str, first: bool) -> StrChunk {
             leading.push_str(line);
         }
     }
-    StrChunk {
+    Some(StrChunk {
         leading,
         table: builder.finish(),
         last_slot,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1775,6 +1991,241 @@ mod tests {
     }
 
     #[test]
+    fn grouped_scans_preserve_slots_and_never_dispatch_nested_reads() {
+        use crate::core::archive::lcg::serial_read_active;
+        use std::sync::atomic::AtomicBool;
+        let mut results = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut groups = FxHashMap::default();
+        for (i, hashes) in results.iter_mut().enumerate() {
+            groups
+                .entry(i % 3)
+                .or_insert_with(Vec::new)
+                .push(StrScanJob {
+                    path: "a.str",
+                    offset: if i == 3 { 4 } else { 0 },
+                    size: if i == 2 { 4 * 1024 * 1024 } else { 4 },
+                    utf16: false,
+                    hashes,
+                });
+        }
+        let calls = AtomicUsize::new(0);
+        let stopped = AtomicBool::new(true);
+        scan_str_groups(groups, TextEncoding::CN, SearchCancel::default(), |group| {
+            assert!(serial_read_active());
+            calls.fetch_add(1, Ordering::Relaxed);
+            match group {
+                0 => Some(b"a>x\nb>y\n".to_vec()),
+                1 => None,
+                _ => Some(b"short".to_vec()),
+            }
+        });
+        assert!(!serial_read_active());
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(results[0], [FxBuildHasher.hash_one(b"a".as_slice())]);
+        assert_eq!(results[3], [FxBuildHasher.hash_one(b"b".as_slice())]);
+        assert!(results[1].is_empty() && results[2].is_empty());
+        let mut groups = FxHashMap::default();
+        groups.insert(0, Vec::new());
+        scan_str_groups(
+            groups,
+            TextEncoding::CN,
+            SearchCancel(Some(&stopped)),
+            |_| panic!("cancelled group read"),
+        );
+    }
+
+    #[test]
+    fn cancelled_waiter_leaves_a_shared_table_load_running() {
+        use std::sync::{atomic::AtomicBool, mpsc};
+        use std::time::{Duration, Instant};
+
+        let path = "string/equipment.chn.str";
+        let links = LazyStringLinks::new(LazyStrPlan::build(
+            vec![(3, path.into())],
+            &[path].into_iter().collect(),
+            TextEncoding::CN,
+        ));
+        let flag = AtomicBool::new(false);
+        let timeout = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let (ready, started) = mpsc::channel();
+            let (release, held) = mpsc::channel();
+            let (done, result) = mpsc::channel();
+            let shared = &links;
+            let builder = scope.spawn(move || {
+                shared.lookup_in_path(
+                    path,
+                    "a",
+                    &|_| {
+                        ready.send(()).unwrap();
+                        held.recv().unwrap();
+                        Some("a>primary".into())
+                    },
+                    Default::default(),
+                )
+            });
+            started.recv_timeout(timeout).unwrap();
+            let cancel = SearchCancel(Some(&flag));
+            scope.spawn(move || {
+                let value = shared.lookup_in_path(path, "a", &|_| unreachable!(), cancel);
+                done.send(value).unwrap();
+            });
+            // Registry, builder and waiter must all own the same gate before cancelling.
+            let start = Instant::now();
+            while Arc::strong_count(&links.load_gates.lock().unwrap()[path]) != 3 {
+                assert!(start.elapsed() < timeout);
+                std::thread::yield_now();
+            }
+            flag.store(true, Ordering::Relaxed);
+            let cancelled = result.recv_timeout(timeout);
+            release.send(()).unwrap();
+            assert_eq!(builder.join().unwrap().as_deref(), Some("primary"));
+            assert_eq!(cancelled, Ok(None));
+        });
+        assert!(links.load_gates.lock().unwrap().is_empty());
+        assert_eq!(
+            links
+                .lookup_in_path(path, "a", &|_| unreachable!(), Default::default())
+                .as_deref(),
+            Some("primary")
+        );
+    }
+
+    #[test]
+    fn cancelled_table_and_cross_index_builds_can_retry() {
+        use crate::core::archive::lcg::serial_read_active;
+        use std::sync::atomic::AtomicBool;
+        let flag = AtomicBool::new(false);
+        let cancel = SearchCancel(Some(&flag));
+        let primary = "string/equipment.chn.str";
+        let other = "string/itemshop.chn.str";
+        let paths = [primary, other].into_iter().collect();
+        let plan = LazyStrPlan::build(
+            vec![(3, primary.into()), (5, other.into())],
+            &paths,
+            TextEncoding::CN,
+        );
+        let links = LazyStringLinks::new(plan);
+        let load = |p: &str| {
+            Some(
+                if p == primary {
+                    "a>primary"
+                } else {
+                    "b>secondary"
+                }
+                .to_owned(),
+            )
+        };
+        let interrupted = links.lookup_title(
+            3,
+            "a",
+            |p| {
+                assert!(serial_read_active());
+                flag.store(true, Ordering::Relaxed);
+                load(p)
+            },
+            |_| unreachable!(),
+            cancel,
+        );
+        assert!(!serial_read_active());
+        assert!(interrupted.is_none());
+        assert!(links.load_gates.lock().unwrap().is_empty());
+        assert!(links.cache.read().unwrap().tables.is_empty());
+        flag.store(false, Ordering::Relaxed);
+        assert_eq!(
+            links
+                .lookup_title(3, "a", load, |_| unreachable!(), cancel)
+                .as_deref(),
+            Some("primary")
+        );
+        assert!(
+            links
+                .lookup_title(
+                    3,
+                    "b",
+                    load,
+                    |_| {
+                        assert!(serial_read_active());
+                        flag.store(true, Ordering::Relaxed);
+                        Vec::new()
+                    },
+                    cancel
+                )
+                .is_none()
+        );
+        assert!(!serial_read_active());
+        assert!(links.cross_index.get().is_none());
+        flag.store(false, Ordering::Relaxed);
+        let scan = |paths: &[&str]| {
+            assert_eq!(paths, &[other]);
+            let mut hashes = Vec::new();
+            scan_str_text_key_hashes(&load(other).unwrap(), &mut hashes);
+            vec![hashes]
+        };
+        assert_eq!(
+            links.lookup_title(3, "b", load, scan, cancel).as_deref(),
+            Some("secondary")
+        );
+    }
+
+    #[test]
+    fn only_title_lookups_replace_numeric_self_links_from_the_same_table() {
+        let primary = "string/equipment.chn.str";
+        let sibling = "string/equipment.kor.str";
+        let unrelated = "equipment/other.chn.str";
+        let paths = [primary, sibling, unrelated].into_iter().collect();
+        let plan = LazyStrPlan::build(vec![(3, primary.into())], &paths, TextEncoding::CN);
+        let load = |p: &str| {
+            Some(
+                match p {
+                    p if p == primary => {
+                        "name_1>name_1\nname_2>首选\nname_3>name_3\nname_4>name_4\nname_5>name_5  \nkind>kind"
+                    }
+                    p if p == sibling => "name_1>장비\nname_2>대체\nname_3>name_33\nname_5>제목\nkind>其它",
+                    _ => "name_4>不相关",
+                }
+                .to_owned(),
+            )
+        };
+        let file = |p: &str| StrListFile {
+            file_name_lower: p.into(),
+            entries: CompactStrTable::from_text(&load(p).unwrap()),
+        };
+        let mut classic = StringView::new();
+        classic.files.insert(3, file(primary));
+        classic
+            .fallbacks
+            .insert(3, vec![file(unrelated), file(sibling)]);
+        let links = LazyStringLinks::new(plan);
+        for (key, expected) in [
+            ("name_1", "장비"),
+            ("name_2", "首选"),
+            ("name_3", "name_3"),
+            ("name_4", "name_4"),
+            ("name_5", "제목"),
+            ("kind", "kind"),
+        ] {
+            assert_eq!(classic.lookup_title(3, key).as_deref(), Some(expected));
+            assert_eq!(
+                links
+                    .lookup_title(3, key, load, |_| unreachable!(), Default::default())
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            classic.lookup_str_opt(3, "name_1").as_deref(),
+            Some("name_1")
+        );
+        assert_eq!(
+            links
+                .lookup_str_opt(3, "name_1", load, |_| unreachable!())
+                .as_deref(),
+            Some("name_1")
+        );
+    }
+
+    #[test]
     fn lazy_cross_group_and_extra_lookups_are_deterministic_when_cold() {
         let pairs = vec![
             (3, "string/equipment.chn.str".to_owned()),
@@ -1828,7 +2279,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_str_key_hash_scanner_matches_full_decode_across_utf8_gbk_and_utf16le() {
+    fn raw_str_key_hash_scanner_matches_full_decode_across_utf8_gbk_and_utf16() {
         // 1. UTF-8 with BOM, comments, value containing `>`, continuation line, and non-ASCII key.
         let utf8_text =
             "\u{feff}// comment>ignored\r\nk_ascii>中文>含大于号\r\n续行内容\r\n한글키>값\r\n";
@@ -1840,6 +2291,7 @@ mod tests {
             false,
             TextEncoding::CN,
             &mut utf8_raw_hashes,
+            Default::default(),
         );
         utf8_raw_hashes.sort_unstable();
         let mut utf8_expected: Vec<u64> = CompactStrTable::from_text(utf8_text)
@@ -1862,6 +2314,7 @@ mod tests {
             false,
             TextEncoding::CN,
             &mut gbk_hashes,
+            Default::default(),
         );
         gbk_hashes.sort_unstable();
         let decoded_gbk = decode_text_fast(
@@ -1892,6 +2345,7 @@ mod tests {
             true,
             TextEncoding::KR,
             &mut utf16_hashes,
+            Default::default(),
         );
         utf16_hashes.sort_unstable();
         let (decoded_u16, _) = encoding_rs::UTF_16LE.decode_with_bom_removal(&utf16_raw);
@@ -1902,6 +2356,37 @@ mod tests {
                 .collect();
         utf16_expected.sort_unstable();
         assert_eq!(utf16_hashes, utf16_expected);
+
+        // Big-endian values spanning many blocks must not be decoded just to index a key.
+        let text = format!(
+            "\u{feff}{}>{}\r\n한글>값\n{}>no\nlast>yes",
+            "a".repeat(128),
+            "中".repeat(40000),
+            "z".repeat(129)
+        );
+        let be: Vec<_> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let mut expected = Vec::new();
+        scan_str_text_key_hashes(&text, &mut expected);
+        let mut found = Vec::new();
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        scan_str_raw_key_hashes(
+            "a.str",
+            &be,
+            false,
+            TextEncoding::CN,
+            &mut found,
+            SearchCancel(Some(&cancelled)),
+        );
+        assert!(found.is_empty());
+        scan_str_raw_key_hashes(
+            "a.str",
+            &be,
+            false,
+            TextEncoding::CN,
+            &mut found,
+            Default::default(),
+        );
+        assert_eq!(found, expected);
     }
 
     #[test]
@@ -1985,7 +2470,7 @@ mod tests {
             cache.tables.insert(
                 tick.to_string().into_boxed_str(),
                 CachedStrTable {
-                    table: CompactStrTable::default(),
+                    table: Arc::default(),
                     bytes: 10,
                     last_tick: AtomicU64::new(tick),
                 },
